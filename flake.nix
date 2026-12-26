@@ -58,14 +58,27 @@
       modules = [./nix/hosts/paperpi.nix];
     };
 
-    checks = forSystems (system: {
-      inherit (self.packages.${system}) paperpi;
-      hardware = import ./nix/checks/hardware.nix {
-        inherit lib;
-        pkgs = pkgsFor system;
-        inherit (self.nixosConfigurations.paperpi) config;
-      };
-    });
+    checks = forSystems (system:
+      {
+        inherit (self.packages.${system}) paperpi;
+        hardware = import ./nix/checks/hardware.nix {
+          inherit lib;
+          pkgs = pkgsFor system;
+          inherit (self.nixosConfigurations.paperpi) config;
+        };
+        settings = import ./nix/checks/settings.nix {
+          inherit lib;
+          pkgs = pkgsFor system;
+          inherit (self.packages.${system}) paperpi;
+          inherit (self.nixosConfigurations.paperpi) extendModules;
+        };
+      }
+      // lib.optionalAttrs (system == "x86_64-linux") {
+        service = import ./nix/checks/service.nix {
+          pkgs = pkgsFor system;
+          inherit rusty-waveshare-drivers;
+        };
+      });
 
     formatter = forSystems (system: (pkgsFor system).alejandra);
 

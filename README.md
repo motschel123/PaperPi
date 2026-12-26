@@ -3,9 +3,8 @@
 Shows a web dashboard on an e-paper panel, with touch input and partial refreshes.
 Everything is one NixOS flake, which can run on its own or as a host in another flake.
 
-**Status:** the NixOS system and the driver are set up. The browser, touch input and
-partial refreshes are next. For now, `paperpi clear` turns the panel white, to check
-the wiring.
+**Status:** the system and the driver run on a Raspberry Pi 4. The dashboard is tested
+with a real browser and a simulated panel, but not on the real panel yet.
 
 ## Hardware
 
@@ -38,7 +37,8 @@ the wiring.
 | `flake.nix` | Inputs and outputs |
 | `nix/modules/hardware.nix` | Raspberry Pi 4, SD card, memory. The driver's module enables SPI |
 | `nix/hosts/` | Example host, for running without another flake |
-| `nix/checks/` | Checks of the evaluated system |
+| `nix/modules/service.nix` | `services.paperpi`, which starts the dashboard |
+| `nix/checks/` | Checks of the evaluated system, and a test in a virtual machine |
 | `crates/paperpi/` | The program, in Rust |
 | `rusty_waveshare_drivers/` | Panel driver, as a submodule |
 
@@ -94,15 +94,6 @@ Then:
 nixos-rebuild switch --flake .#paperpi --build-host user@builder --target-host root@paperpi.local
 ```
 
-### Build faster on a PC
-
-On an `x86_64-linux` builder, compiling the Rust programs under emulation is slow. This
-setting of the host compiles them natively, for the Raspberry Pi:
-
-```nix
-paperpi.crossCompileFrom = "x86_64-linux";
-```
-
 ## Use in another flake
 
 ```nix
@@ -123,10 +114,97 @@ This includes the hardware setup, the driver with its `epaper` command, and the 
 host name, users, SSH and network. [nix/hosts/paperpi.nix](nix/hosts/paperpi.nix) is a
 complete example.
 
+### Build faster on a PC
+
+On an `x86_64-linux` builder, compiling the Rust programs under emulation is slow. This
+setting of the host compiles them natively, for the Raspberry Pi:
+
+```nix
+paperpi.crossCompileFrom = "x86_64-linux";
+```
+
+## Show a dashboard
+
+```nix
+services.paperpi = {
+  enable = true;
+  url = "https://dashboard.example.com";
+};
+```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `url` | | Page to show |
+| `rotation` | `0` | Clockwise, in degrees: 0, 90, 180 or 270 |
+| `scale` | `1.0` | Makes everything on the page larger or smaller |
+| `extraCss` | | Added to every page |
+| `devtoolsPort` | `9222` | Port on the Pi to control the browser, see [Log in](#log-in) |
+| `touch.device` | finds one | Input device of the touch panel |
+| `touch.calibration` | `[1 0 0 0 1 0]` | Like `LIBINPUT_CALIBRATION_MATRIX` |
+| `refresh.fullIntervalSecs` | `180` | Seconds between full refreshes, or more |
+| `refresh.touchPartials` | `5` | Partial refreshes for touches until the next full one, or fewer |
+| `refresh.pagePartials` | `5` | The same for changes of the page itself |
+| `refresh.cleanUpAfter` | `5` | Full refresh after this many partial ones, once nobody touches the panel |
+| `refresh.largeChange` | `0.4` | Share of the panel above which a change gets a full refresh |
+| `refresh.touchWindowSecs` | `5` | Changes this soon after a touch belong to it |
+| `refresh.touchIdleSecs` | `30` | Nobody touches the panel after this many seconds without a touch |
+| `refresh.sleepAfterSecs` | `60` | Cut the power of the panel when idle, at most 600 |
+| `refresh.maxAgeSecs` | `86400` | Refresh at least this often |
+
+Once the partial refreshes are used up, changes wait for the next full refresh.
+
+See what it does with `journalctl -u paperpi`. Stop it before you use the panel in
+another way, and wait 180 seconds between full refreshes:
+
+```bash
+sudo systemctl stop paperpi
+sudo paperpi clear
+```
+
+### Log in
+
+If the dashboard needs a login, enter it once from another computer. The browser on the
+Pi remembers it for as long as the website allows.
+
+1. Open a tunnel, and leave it open:
+
+   ```bash
+   ssh -N -L 9222:localhost:9222 user@paperpi.local
+   ```
+
+2. Open `chrome://inspect` in Chrome or Chromium on your computer. Under *Configure*, add
+   `localhost:9222` if it isn't there.
+3. Click *inspect* below the page. Its picture on the left takes clicks and text.
+
 ## Development
+
+To try a page without a panel, write what it would show to PNG files:
+
+```bash
+cargo run -p paperpi -- run config.json --png pictures
+```
+
+`config.json` has the same settings as the service, and these:
+
+```json
+{
+  "url": "https://dashboard.example.com",
+  "browser": "/path/to/chromium",
+  "stateDir": "state"
+}
+```
+
+All checks, including tests with Chromium or Chrome if there is one:
+
 
 ```bash
 bin/check.sh
+```
+
+On an `x86_64-linux` computer with KVM, this runs the whole service in a virtual machine:
+
+```bash
+nix build .#checks.x86_64-linux.service
 ```
 
 The driver is pinned twice, as a submodule for Cargo and as a flake input for Nix. This

@@ -18,7 +18,10 @@
     in
       path: args: cross.callPackage path ({inherit rustPlatform;} // args);
 in {
-  imports = [self.nixosModules.hardware];
+  imports = [
+    self.nixosModules.hardware
+    (import ./service.nix {inherit rusty-waveshare-drivers;})
+  ];
 
   options.paperpi.crossCompileFrom = lib.mkOption {
     type = lib.types.nullOr (lib.types.enum ["x86_64-linux"]);
@@ -31,9 +34,8 @@ in {
   };
 
   config = {
-    environment.systemPackages = [
-      (callPackage ../package.nix {inherit rusty-waveshare-drivers;})
-    ];
+    services.paperpi.package = lib.mkIf (buildSystem != null) (lib.mkDefault (callPackage ../package.nix {inherit rusty-waveshare-drivers;}));
+    environment.systemPackages = [config.services.paperpi.package];
     hardware.epaper.package = lib.mkIf (buildSystem != null) (callPackage "${rusty-waveshare-drivers}/nix/package.nix" {});
   };
 }
