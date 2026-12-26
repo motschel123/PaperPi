@@ -27,7 +27,21 @@ check_nix_style() {
 check_rust() {
   cargo fmt --check --package paperpi &&
     cargo clippy --quiet --package paperpi --all-targets -- --deny warnings &&
-    cargo test --quiet --package paperpi
+    cargo test --quiet --package paperpi &&
+    check_with_browser
+}
+
+check_with_browser() {
+  local chrome="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+  local browser="${PAPERPI_TEST_BROWSER:-}"
+  [[ -z "$browser" ]] && browser="$(command -v chromium || true)"
+  [[ -z "$browser" && -x "$chrome" ]] && browser="$chrome"
+  if [[ -z "$browser" ]]; then
+    echo "SKIPPED: browser tests. Set PAPERPI_TEST_BROWSER to the path of Chromium" >&2
+    return 0
+  fi
+  PAPERPI_TEST_BROWSER="$browser" cargo test --quiet --package paperpi --test browser -- \
+    --ignored --test-threads 3
 }
 
 if [[ -z "${PAPERPI_DEV_SHELL:-}" ]]; then

@@ -2,3 +2,13 @@
 members = ["crates/paperpi"]
 exclude = ["rusty_waveshare_drivers"]
 resolver = "3"
+
+# Image processing is very slow without optimization, also in tests.
+[profile.dev.package.paperpi]
+opt-level = 2
+
+[profile.dev.package.image]
+opt-level = 2
+
+[profile.dev.package.png]
+opt-level = 2
