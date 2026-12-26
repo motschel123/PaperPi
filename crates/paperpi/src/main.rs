@@ -42,7 +42,7 @@ enum Command {
     Off,
     /// Turn the panel white, then cut its power. Checks the wiring, and prepares it for storage.
     ///
-    /// Wait at least 180 seconds between two refreshes, to protect the panel.
+    /// Wait at least 120 seconds between two refreshes, to protect the panel.
     Clear,
 }
 

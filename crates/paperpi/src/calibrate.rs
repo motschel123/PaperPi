@@ -1,6 +1,7 @@
 //! Finds out where the touch panel sits, by asking for taps on crosses.
 
 use std::error::Error;
+use std::ops::RangeInclusive;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -248,7 +249,7 @@ impl<D: Display> Session<'_, D> {
                 self.update(&frame_picture(self.rotation, area, margins, true))?;
                 return Ok(Some(margins));
             }
-            let Some(step) = steps(self.rotation, area).find(|step| step.is_hit(x, y)) else {
+            let Some(step) = tapped_step(self.rotation, area, x, y) else {
                 (self.prompt)(Prompt::Missed(x, y));
                 continue;
             };
@@ -362,13 +363,14 @@ fn draw_cross(picture: &mut GrayImage, target: Point) -> (i32, i32) {
 }
 
 /// 3 x 5 pixels each, one number per row.
-const DIGITS: [[u8; 5]; 6] = [
+const DIGITS: [[u8; 5]; 7] = [
     [0b111, 0b101, 0b101, 0b101, 0b111],
     [0b010, 0b110, 0b010, 0b010, 0b111],
     [0b111, 0b001, 0b111, 0b100, 0b111],
     [0b111, 0b001, 0b111, 0b001, 0b111],
     [0b101, 0b101, 0b111, 0b001, 0b001],
     [0b111, 0b100, 0b111, 0b001, 0b111],
+    [0b111, 0b100, 0b111, 0b101, 0b111],
 ];
 const DIGIT_SCALE: i32 = 5;
 
@@ -416,12 +418,14 @@ impl Step {
     }
 }
 
-/// From -2 to 2 for every side, like a staircase that crosses it. Leaves out those that
+/// From -2 to 6 for every side, like a staircase that crosses it. Leaves out those that
 /// aren't on the display.
 fn steps(rotation: Rotation, area: Area) -> impl Iterator<Item = Step> {
     const RISE: i32 = 8;
-    const NUMBER_DISTANCE: i32 = 50;
-    const ZONE_DEPTH: i32 = 110;
+    const NUMBERS: RangeInclusive<i32> = -2..=6;
+    const MIDDLE_NUMBER: i32 = 2;
+    const NUMBER_DISTANCE: i32 = 80;
+    const ZONE_DEPTH: i32 = 130;
 
     let (middle_x, middle_y) = middle(area);
     let [left, top, width, height] =
@@ -429,7 +433,7 @@ fn steps(rotation: Rotation, area: Area) -> impl Iterator<Item = Step> {
     let (right, bottom) = (left + width, top + height);
     let (page_width, page_height) = rotation.page_size();
     let (page_width, page_height) = (page_width as i32, page_height as i32);
-    let distance = (width.min(height) / 8).min(60);
+    let distance = (width.min(height) / 10).min(60);
     let length = distance - 10;
 
     [Side::Top, Side::Right, Side::Bottom, Side::Left]
@@ -441,10 +445,10 @@ fn steps(rotation: Rotation, area: Area) -> impl Iterator<Item = Step> {
                 Side::Bottom => page_height - bottom,
                 Side::Left => left,
             };
-            let numbers = (-2..=2).filter(move |number| -number * RISE <= space);
+            let numbers = NUMBERS.filter(move |number| -number * RISE <= space);
             numbers.map(move |number| {
                 let margin = number * RISE;
-                let along = distance * number;
+                let along = distance * (number - MIDDLE_NUMBER);
                 let (x, y) = (middle_x + along, middle_y + along);
                 let half = distance / 2;
                 let (target, line, zone) = match side {
@@ -479,6 +483,13 @@ fn steps(rotation: Rotation, area: Area) -> impl Iterator<Item = Step> {
                 }
             })
         })
+}
+
+/// The closest one, if any.
+fn tapped_step(rotation: Rotation, area: Area, x: i32, y: i32) -> Option<Step> {
+    steps(rotation, area)
+        .filter(|step| step.is_hit(x, y))
+        .min_by_key(|step| (step.target.0 - x).pow(2) + (step.target.1 - y).pow(2))
 }
 
 /// In pixels
@@ -604,7 +615,7 @@ mod tests {
         chosen: &[(Side, i32)],
         finger: impl Fn(usize, Point) -> Point,
     ) -> (Outcome, Vec<Prompt>, TestDisplay, tempfile::TempDir) {
-        calibrate_with_interval(180, degrees, panel, chosen, finger)
+        calibrate_with_interval(120, degrees, panel, chosen, finger)
     }
 
     fn calibrate_with_interval(
@@ -778,7 +789,7 @@ mod tests {
         // Changes the mind about the top
         let chosen = [
             (Side::Top, 1),
-            (Side::Left, 2),
+            (Side::Left, 6),
             (Side::Top, -2),
             (Side::Right, -1),
             (Side::Bottom, 0),
@@ -794,7 +805,7 @@ mod tests {
             let expected = Margins {
                 top: -16,
                 right: -8,
-                left: 16,
+                left: 48,
                 ..Margins::default()
             };
             assert_eq!(result.unwrap().unwrap().1, expected);
@@ -828,21 +839,17 @@ mod tests {
                 .map(|step| step.number)
                 .collect()
         };
-        assert_eq!(numbers(Side::Top), [-2, -1, 0, 1, 2]);
-        assert_eq!(numbers(Side::Bottom), [0, 1, 2]);
+        assert_eq!(numbers(Side::Top), [-2, -1, 0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(numbers(Side::Bottom), [0, 1, 2, 3, 4, 5, 6]);
     }
 
     #[test]
     fn numbers_react_to_taps_around_them() {
         let area = SMALL.area(Rotation::None).unwrap();
-        let hit = |x, y| -> Vec<_> {
-            steps(Rotation::None, area)
-                .filter(|step| step.is_hit(x, y))
-                .map(|step| (step.side, step.number))
-                .collect()
-        };
+        let hit =
+            |x, y| tapped_step(Rotation::None, area, x, y).map(|step| (step.side, step.number));
         for step in steps(Rotation::None, area) {
-            let expected = [(step.side, step.number)];
+            let expected = Some((step.side, step.number));
             let (x, y) = step.target;
             for (dx, dy) in [(0, 0), (25, 25), (-25, 25), (25, -25), (-25, -25)] {
                 assert_eq!(hit(x + dx, y + dy), expected);
@@ -851,7 +858,7 @@ mod tests {
             assert_eq!(hit(left + width / 2, top + height / 2), expected);
         }
         let (x, y) = middle(area);
-        assert_eq!(hit(x, y), []);
+        assert_eq!(hit(x, y), None);
     }
 
     #[test]

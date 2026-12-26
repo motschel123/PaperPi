@@ -10,7 +10,7 @@ use serde::Deserialize;
 use crate::frame::{Change, Frame};
 
 /// Waveshare's minimum between two refreshes. Applied to full ones.
-pub const MIN_FULL_INTERVAL_SECS: u64 = 180;
+pub const MIN_FULL_INTERVAL_SECS: u64 = 120;
 /// The panel must not stay powered for long.
 const MAX_SLEEP_AFTER_SECS: u64 = 10 * 60;
 
@@ -366,7 +366,7 @@ mod tests {
             Ok(())
         );
         for json in [
-            r#"{"fullIntervalSecs": 179}"#,
+            r#"{"fullIntervalSecs": 119}"#,
             r#"{"touchPartials": 6}"#,
             r#"{"pagePartials": 6}"#,
             r#"{"maxAgeSecs": 86401}"#,
@@ -386,7 +386,7 @@ mod tests {
         let mut panel = Panel::new(Some(50));
         panel.show(0);
         panel.wait(200);
-        assert_eq!(panel.take_refreshes(), [(130, 'F')]);
+        assert_eq!(panel.take_refreshes(), [(70, 'F')]);
     }
 
     #[test]
@@ -428,7 +428,7 @@ mod tests {
         assert_eq!(panel.take_log(), [1, 2, 3, 4, 5].map(|at| (at, 'P')));
         assert!(!panel.is_up_to_date());
         panel.wait(300);
-        assert_eq!(panel.take_refreshes(), [(180, 'F')]);
+        assert_eq!(panel.take_refreshes(), [(120, 'F')]);
         assert!(panel.is_up_to_date());
     }
 
@@ -445,7 +445,7 @@ mod tests {
                 .iter()
                 .filter(|(_, kind)| *kind == 'F')
                 .collect::<Vec<_>>(),
-            [&(180, 'F')]
+            [&(120, 'F')]
         );
     }
 
@@ -500,7 +500,7 @@ mod tests {
         for (at, kind) in refreshes {
             if kind == 'F' {
                 assert!(
-                    at - last_full >= 180,
+                    at - last_full >= 120,
                     "full refreshes at {last_full} and {at} s"
                 );
                 (last_full, partials, fulls) = (at, 0, fulls + 1);
@@ -519,11 +519,11 @@ mod tests {
             panel.wait(1);
             panel.show(number);
         }
-        panel.wait(165);
-        panel.schedule.touched(panel.now); // at 170 s
+        panel.wait(105);
+        panel.schedule.touched(panel.now); // at 110 s
         panel.take_log();
         panel.wait(200);
-        assert_eq!(panel.take_refreshes(), [(200, 'F')]);
+        assert_eq!(panel.take_refreshes(), [(140, 'F')]);
     }
 
     #[test]
@@ -543,7 +543,7 @@ mod tests {
         panel.wait(10);
         panel.schedule.page_shows(panel.now, black());
         panel.wait(400);
-        assert_eq!(panel.take_refreshes(), [(11, 'P'), (180, 'F')]);
+        assert_eq!(panel.take_refreshes(), [(11, 'P'), (120, 'F')]);
         panel.show(0);
         assert_eq!(panel.take_refreshes(), [(410, 'F')]);
     }
@@ -578,7 +578,7 @@ mod tests {
         assert_eq!(schedule.next_job(at(1)), None, "the panel is busy");
         schedule.done(at(10), &job);
         assert!(matches!(
-            schedule.next_job(at(189)),
+            schedule.next_job(at(129)),
             Some(Job::Partial { .. })
         ));
     }

@@ -33,7 +33,7 @@
     };
   };
   refused = {
-    "a short full interval" = {refresh.fullIntervalSecs = 179;};
+    "a short full interval" = {refresh.fullIntervalSecs = 119;};
     "too many touch partials" = {refresh.touchPartials = 6;};
     "too many page partials" = {refresh.pagePartials = 6;};
     "a panel that never sleeps" = {refresh.sleepAfterSecs = 601;};

@@ -23,7 +23,8 @@ Everything is one NixOS flake, which can run on its own or as a host in another 
 
 ### Protect the panel
 
-- Wait at least 180 seconds between full refreshes.
+- Wait between full refreshes. Waveshare recommends at least 180 seconds, except for panels
+  with partial refreshes. PaperPi waits 120 seconds.
 - Do a full refresh after a few partial ones. Otherwise the panel can be damaged for good.
 - Don't leave the panel powered when idle. It has to be asleep or off.
 - Refresh it every 24 hours, and turn it white before storing it.
@@ -141,7 +142,7 @@ services.paperpi = {
 | `touch.device` | finds one | Input device of the touch panel |
 | `touch.calibration` | last result | See [Calibrate the touch panel](#calibrate-the-touch-panel) |
 | `touch.margins` | last result | Pixels that the page leaves out at the `top`, `right`, `bottom` and `left`. Negative numbers make it larger |
-| `refresh.fullIntervalSecs` | `180` | Seconds between full refreshes, or more |
+| `refresh.fullIntervalSecs` | `120` | Seconds between full refreshes, or more |
 | `refresh.touchPartials` | `5` | Partial refreshes for touches until the next full one, or fewer |
 | `refresh.pagePartials` | `5` | The same for changes of the page itself |
 | `refresh.cleanUpAfter` | `5` | Full refresh after this many partial ones, once nobody touches the panel |
@@ -154,7 +155,7 @@ services.paperpi = {
 Once the partial refreshes are used up, changes wait for the next full refresh.
 
 See what it does with `journalctl -u paperpi`. Stop it before you use the panel in
-another way, and wait 180 seconds between full refreshes:
+another way, and wait 120 seconds between full refreshes:
 
 ```bash
 sudo systemctl stop paperpi
@@ -175,13 +176,13 @@ order that the terminal asks for: first four at the bottom in the middle, then f
 across the touch panel. Each one disappears after its tap. All of the first four have to be
 below the touch panel.
 
-At last, a frame shows where the page will be, with lines from -2 to 2 at each
+At last, a frame shows where the page will be, with lines from -2 to 6 at each
 side, 8 pixels apart. To move a side, for example because the border of the touch panel
 hides it, tap the number of the outermost line there that you can see completely. The chosen
 numbers turn black. Tap the check mark in the middle to save, or press Ctrl-C to keep the old
 calibration. The dashboard then starts again.
 
-It can take up to three minutes until the first crosses and until the dashboard is back,
+It can take up to two minutes until the first crosses and until the dashboard is back,
 as the panel needs a break between full refreshes. The calibration itself may do
 more than the usual 10 partial refreshes in a row, so that every tap shows right away.
 

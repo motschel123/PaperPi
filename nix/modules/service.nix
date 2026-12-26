@@ -92,7 +92,7 @@ in {
 
     # The limits protect the panel. The program refuses others, too.
     refresh = {
-      fullIntervalSecs = setting (types.addCheck types.ints.unsigned (secs: secs >= 180)) 180 "Seconds between two full refreshes, at least 180.";
+      fullIntervalSecs = setting (types.addCheck types.ints.unsigned (secs: secs >= 120)) 120 "Seconds between two full refreshes, at least 120.";
       touchPartials = setting (types.ints.between 0 5) 5 "Partial refreshes for touches until the next full one.";
       pagePartials = setting (types.ints.between 0 5) 5 "Partial refreshes for changes of the page itself until the next full one.";
       cleanUpAfter = setting types.ints.positive 5 "Full refresh after this many partial ones, once nobody touches the panel.";
@@ -100,7 +100,7 @@ in {
       touchWindowSecs = setting types.ints.unsigned 5 "Changes up to this many seconds after a touch belong to it.";
       touchIdleSecs = setting types.ints.unsigned 30 "Nobody touches the panel after this many seconds without a touch.";
       sleepAfterSecs = setting (types.ints.between 0 600) 60 "Cut the power of the panel after this many idle seconds.";
-      maxAgeSecs = setting (types.ints.between 180 86400) 86400 "Refresh at least this often, in seconds.";
+      maxAgeSecs = setting (types.ints.between 120 86400) 86400 "Refresh at least this often, in seconds.";
     };
   };
 
