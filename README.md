@@ -94,6 +94,15 @@ Then:
 nixos-rebuild switch --flake .#paperpi --build-host user@builder --target-host root@paperpi.local
 ```
 
+### Build faster on a PC
+
+On an `x86_64-linux` builder, compiling the Rust programs under emulation is slow. This
+setting of the host compiles them natively, for the Raspberry Pi:
+
+```nix
+paperpi.crossCompileFrom = "x86_64-linux";
+```
+
 ## Use in another flake
 
 ```nix

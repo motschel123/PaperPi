@@ -44,10 +44,7 @@
 
     nixosModules = {
       hardware = import ./nix/modules/hardware.nix {inherit nixos-raspberrypi rusty-waveshare-drivers;};
-      default = {pkgs, ...}: {
-        imports = [self.nixosModules.hardware];
-        environment.systemPackages = [(paperpiFor pkgs)];
-      };
+      default = import ./nix/modules/paperpi.nix {inherit self nixpkgs rusty-waveshare-drivers;};
     };
 
     # nixpkgs.lib.nixosSystem with everything a PaperPi needs. Takes the same arguments.
