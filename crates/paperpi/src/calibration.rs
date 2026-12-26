@@ -117,14 +117,15 @@ impl Calibration {
 }
 
 /// Pixels at the sides of the touch panel that the page leaves out, seen upright. For
-/// touch panels that reach below their frame, where nobody can see them.
+/// touch panels that reach below their frame, where nobody can see them. Negative ones let
+/// the page reach further than the touch panel.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Margins {
-    pub top: u32,
-    pub right: u32,
-    pub bottom: u32,
-    pub left: u32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub left: i32,
 }
 
 impl Margins {
@@ -170,18 +171,28 @@ pub struct Area {
 }
 
 impl Area {
-    pub fn without(self, margins: Margins) -> Result<Self> {
+    /// Never reaches beyond the display.
+    pub fn without(self, margins: Margins, rotation: Rotation) -> Result<Self> {
         let Margins {
             top,
             right,
             bottom,
             left,
         } = margins;
+        let (page_width, page_height) = rotation.page_size();
+        // Start and size, without leaving the display
+        let shrink = |start: u32, size: u32, before: i32, after: i32, max: u32| {
+            let end = (i64::from(start + size) - i64::from(after)).clamp(0, max.into());
+            let start = (i64::from(start) + i64::from(before)).clamp(0, max.into());
+            (start as u32, (end - start).max(0) as u32)
+        };
+        let (x, width) = shrink(self.x, self.width, left, right, page_width);
+        let (y, height) = shrink(self.y, self.height, top, bottom, page_height);
         Self {
-            x: self.x.saturating_add(left),
-            y: self.y.saturating_add(top),
-            width: self.width.saturating_sub(left.saturating_add(right)),
-            height: self.height.saturating_sub(top.saturating_add(bottom)),
+            x,
+            y,
+            width,
+            height,
         }
         .check()
     }
@@ -332,15 +343,36 @@ mod tests {
             width: 695,
             height: 534,
         };
-        assert_eq!(area.without(margins).unwrap(), expected);
-        assert_eq!(area.without(Margins::default()).unwrap(), area);
-        assert!(
-            area.without(Margins {
-                top: 9999,
-                ..margins
-            })
-            .is_err()
+        assert_eq!(area.without(margins, Rotation::None).unwrap(), expected);
+        assert_eq!(
+            area.without(Margins::default(), Rotation::None).unwrap(),
+            area
         );
+        for top in [9999, i32::MAX] {
+            let margins = Margins { top, ..margins };
+            assert!(area.without(margins, Rotation::None).is_err());
+        }
+
+        // Larger than the touch panel, but not than the display
+        let margins = Margins {
+            top: -16,
+            right: i32::MIN,
+            bottom: -16,
+            left: -8,
+        };
+        let expected = Area {
+            x: 112,
+            y: 120,
+            width: 848,
+            height: 560,
+        };
+        assert_eq!(area.without(margins, Rotation::None).unwrap(), expected);
+        let margins = Margins {
+            top: 10,
+            right: -5,
+            bottom: 0,
+            left: 20,
+        };
 
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(Margins::load(dir.path()).unwrap(), None);

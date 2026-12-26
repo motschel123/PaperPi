@@ -20,7 +20,10 @@
       touch = {
         device = "/dev/input/event0";
         calibration = [0 1 0 (-1) 0 1.0];
-        margins.top = 10;
+        margins = {
+          top = 10;
+          left = -8;
+        };
       };
       refresh = {
         fullIntervalSecs = 600;

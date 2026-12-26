@@ -1,5 +1,6 @@
 use std::error::Error;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -99,6 +100,14 @@ fn run(config: &Config, png: Option<PathBuf>) -> Result<()> {
     }
 }
 
+/// Like `println`, but goes on without a terminal, for example after a lost connection.
+/// The panel has to be switched off then, too.
+macro_rules! say {
+    ($($text:tt)*) => {
+        let _ = writeln!(std::io::stdout(), $($text)*);
+    };
+}
+
 fn calibrate(config: &Config) -> Result<()> {
     let should_stop = stop_signal()?;
     let mut panel = panel(config)?;
@@ -106,14 +115,12 @@ fn calibrate(config: &Config) -> Result<()> {
     let (_sender, touches) = listen(config, Calibration::default());
     let result = calibrate::run(config, &mut panel, &touches, &should_stop, &mut explain)?;
     let Some((Calibration(matrix), margins)) = result else {
-        println!("Stopped, nothing was saved.");
+        say!("Stopped, nothing was saved.");
         return Ok(());
     };
-    println!("Saved. PaperPi uses it from now on.");
+    say!("Saved. PaperPi uses it from now on.");
     if config.touch.calibration.is_some() || config.touch.margins.is_some() {
-        println!(
-            "But your NixOS settings have another one, which comes first. Remove or replace it."
-        );
+        say!("But your NixOS settings have another one, which comes first. Remove or replace it.");
     }
     // Nix needs parentheses around negative numbers in lists
     let numbers = matrix.map(|number| {
@@ -123,39 +130,55 @@ fn calibrate(config: &Config) -> Result<()> {
             format!("{number:.5}")
         }
     });
-    println!("To keep it in your NixOS settings, also on a new SD card:");
-    println!("  services.paperpi.touch = {{");
-    println!("    calibration = [{}];", numbers.join(" "));
+    say!("To keep it in your NixOS settings, also on a new SD card:");
+    say!("  services.paperpi.touch = {{");
+    say!("    calibration = [{}];", numbers.join(" "));
     let Margins {
         top,
         right,
         bottom,
         left,
     } = margins;
-    println!(
-        "    margins = {{ top = {top}; right = {right}; bottom = {bottom}; left = {left}; }};"
-    );
-    println!("  }};");
+    say!("    margins = {{ top = {top}; right = {right}; bottom = {bottom}; left = {left}; }};");
+    say!("  }};");
     Ok(())
 }
 
 fn explain(prompt: Prompt) {
     match prompt {
-        Prompt::Wait(time) => println!(
-            "Waiting {} seconds, as the panel needs a break after its last refresh ...",
-            time.as_secs() + 1
-        ),
-        Prompt::Drawing => println!("Drawing, please wait ..."),
-        Prompt::Tap { number, total, .. } => println!("Tap cross {number} of {total}"),
-        Prompt::TapAgain => println!("These taps don't fit to the crosses. Again, please:"),
-        Prompt::Check(area) => {
-            println!("The page will be inside the frame on the display ({area}).");
-            println!("Does the border of the touch panel hide a side of it? Then tap the lowest");
-            println!("number at that side whose line you can see completely.");
-            println!("Tap the cross in the middle to save, or press Ctrl-C to change nothing.");
+        Prompt::Wait(time) => {
+            say!(
+                "The panel needs a break after its last refresh, {} seconds left ...",
+                time.as_secs_f32().ceil()
+            );
         }
-        Prompt::Margin(side, pixels) => println!("{side:?}: {pixels} pixels less"),
-        Prompt::Missed => println!("Tap a number, or the cross in the middle"),
+        Prompt::Drawing => {
+            say!("Drawing, please wait ...");
+        }
+        Prompt::Tap { number, total, .. } => {
+            say!("Tap cross {number} of {total}");
+        }
+        Prompt::TapAgain => {
+            say!("These taps don't fit to the crosses. Again, please:");
+        }
+        Prompt::Check(area) => {
+            say!("The page will be inside the frame on the display ({area}).");
+            say!("The lines at each side show where else the page could end. Tap the number of");
+            say!("the outermost line that you can see completely, for every side to change.");
+            say!("Tap the cross in the middle to save, or press Ctrl-C to change nothing.");
+        }
+        Prompt::Margin(side, 0) => {
+            say!("{side:?}: at the frame");
+        }
+        Prompt::Margin(side, pixels) if pixels < 0 => {
+            say!("{side:?}: {} pixels larger", -pixels);
+        }
+        Prompt::Margin(side, pixels) => {
+            say!("{side:?}: {pixels} pixels smaller");
+        }
+        Prompt::Missed => {
+            say!("Tap a number, or the cross in the middle");
+        }
     }
 }
 

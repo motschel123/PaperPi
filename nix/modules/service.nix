@@ -19,13 +19,15 @@
     fi
     systemctl=${config.systemd.package}/bin/systemctl
     if [ "$($systemctl is-active paperpi)" != inactive ]; then
-      trap 'echo "Starting PaperPi again, the page follows within a few minutes"; $systemctl start --no-block paperpi' EXIT
+      # Without a terminal, for example after a lost connection, `echo` fails
+      trap '$systemctl start --no-block paperpi; echo "Starting PaperPi again, the page follows within a few minutes" || true' EXIT
       echo "Pausing PaperPi"
       $systemctl stop paperpi
     fi
-    # The program ends by itself after Ctrl-C, once the panel is off
-    trap : INT
-    ${pkgs.util-linux}/bin/runuser -u paperpi -- ${paperpi} calibrate ${configFile}
+    # The program ends by itself after these, once the panel is off. PaperPi must not start
+    # before that, so no other process may stand in between.
+    trap : INT TERM HUP
+    ${pkgs.util-linux}/bin/setpriv --reuid=paperpi --regid=paperpi --init-groups ${paperpi} calibrate ${configFile}
   '';
 in {
   options.services.paperpi = {
@@ -76,13 +78,14 @@ in {
       };
       margins = mkOption {
         type = types.nullOr (types.submodule {
-          options = lib.genAttrs ["top" "right" "bottom" "left"] (side: setting types.ints.unsigned 0 "Pixels at the ${side}.");
+          options = lib.genAttrs ["top" "right" "bottom" "left"] (side: setting types.int 0 "Pixels at the ${side}.");
         });
         default = null;
         example = {top = 10;};
         description = ''
-          Sides of the touch panel that the page leaves out, as its border hides them. Uses
-          the result of `paperpi-calibrate` if not set.
+          Sides of the touch panel that the page leaves out, as its border hides them.
+          Negative numbers let the page reach further. Uses the result of
+          `paperpi-calibrate` if not set.
         '';
       };
     };

@@ -75,7 +75,9 @@ impl Config {
             Some(margins) => margins,
             None => Margins::load(&self.state_dir)?.unwrap_or_default(),
         };
-        self.calibration()?.area(self.rotation)?.without(margins)
+        self.calibration()?
+            .area(self.rotation)?
+            .without(margins, self.rotation)
     }
 }
 

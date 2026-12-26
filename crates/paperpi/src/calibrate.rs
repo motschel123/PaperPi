@@ -35,6 +35,7 @@ const SECOND_TARGETS: [Point; 5] = [
 /// About 7 mm. A finger isn't more precise than about half of that.
 const MAX_ERROR: f32 = 25.0;
 const TICK: Duration = Duration::from_millis(100);
+const WAIT_MESSAGE_INTERVAL: Duration = Duration::from_secs(15);
 /// Cut the power of the display if nobody taps for this long.
 const SLEEP_AFTER: Duration = Duration::from_secs(20);
 
@@ -50,7 +51,8 @@ const BLACK: Luma<u8> = Luma([0]);
 /// What the user has to know or do.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Prompt {
-    /// The panel needs a break between two full refreshes.
+    /// The panel needs a break between two full refreshes. Tells the remaining time now and
+    /// then.
     Wait(Duration),
     Drawing,
     Tap {
@@ -63,8 +65,8 @@ pub enum Prompt {
     /// The frame shows the result. A tap on the cross in its middle accepts it, and a tap on
     /// a number moves a side of the page.
     Check(Area),
-    /// The page leaves out this many pixels at a side.
-    Margin(Side, u32),
+    /// The page leaves out this many pixels at a side, or reaches further if negative.
+    Margin(Side, i32),
     /// The tap was neither on the cross nor on a number.
     Missed,
 }
@@ -162,11 +164,16 @@ impl<D: Display> Session<'_, D> {
                 .elapsed()?
                 .map_or(Duration::ZERO, |elapsed| interval.saturating_sub(elapsed)))
         };
-        let wait = remaining()?;
-        if !wait.is_zero() {
-            (self.prompt)(Prompt::Wait(wait));
-        }
-        while !self.is_stopped() && !remaining()?.is_zero() {
+        let mut announced = None;
+        while !self.is_stopped() {
+            let wait = remaining()?;
+            if wait.is_zero() {
+                break;
+            }
+            if is_news(wait, announced) {
+                announced = Some(wait);
+                (self.prompt)(Prompt::Wait(wait));
+            }
             std::thread::sleep(TICK);
         }
         Ok(!self.is_stopped())
@@ -222,7 +229,7 @@ impl<D: Display> Session<'_, D> {
             if is_hit(middle(area)) {
                 return Ok(Some(margins));
             }
-            let Some(step) = steps(area).find(|step| is_hit(step.target)) else {
+            let Some(step) = steps(self.rotation, area).find(|step| is_hit(step.target)) else {
                 (self.prompt)(Prompt::Missed);
                 continue;
             };
@@ -298,6 +305,11 @@ impl<D: Display> Session<'_, D> {
     }
 }
 
+/// Whether to tell about the remaining time, given what was told last.
+fn is_news(remaining: Duration, announced: Option<Duration>) -> bool {
+    announced.is_none_or(|last| remaining + WAIT_MESSAGE_INTERVAL <= last)
+}
+
 fn fill(picture: &mut GrayImage, x: i32, y: i32, width: i32, height: i32) {
     for (x, y) in (y..y + height).flat_map(|y| (x..x + width).map(move |x| (x, y))) {
         if let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y))
@@ -353,34 +365,43 @@ const LINE: i32 = 3;
 /// A line near a side of the frame, with a number to tap. It is where the page would end.
 struct Step {
     side: Side,
-    number: usize,
-    /// Distance from the side
-    margin: u32,
+    number: i32,
+    /// Distance from the side, negative outside of the frame
+    margin: i32,
     /// Middle of the number, in pixels
     target: (i32, i32),
     /// Left, top, width and height
     line: [i32; 4],
 }
 
-/// Six per side, like a staircase that leads away from it.
-fn steps(area: Area) -> impl Iterator<Item = Step> {
-    const COUNT: i32 = 6;
-    const RISE: i32 = 5;
+/// From -2 to 2 for every side, like a staircase that crosses it. Leaves out those that
+/// aren't on the display.
+fn steps(rotation: Rotation, area: Area) -> impl Iterator<Item = Step> {
+    const RISE: i32 = 8;
     const NUMBER_DISTANCE: i32 = 50;
 
     let (middle_x, middle_y) = middle(area);
     let [left, top, width, height] =
         [area.x, area.y, area.width, area.height].map(|size| size as i32);
     let (right, bottom) = (left + width, top + height);
+    let (page_width, page_height) = rotation.page_size();
+    let (page_width, page_height) = (page_width as i32, page_height as i32);
     let distance = (width.min(height) / 8).min(60);
     let length = distance - 10;
 
     [Side::Top, Side::Right, Side::Bottom, Side::Left]
         .into_iter()
         .flat_map(move |side| {
-            (0..COUNT).map(move |number| {
+            let space = match side {
+                Side::Top => top,
+                Side::Right => page_width - right,
+                Side::Bottom => page_height - bottom,
+                Side::Left => left,
+            };
+            let numbers = (-2..=2).filter(move |number| -number * RISE <= space);
+            numbers.map(move |number| {
                 let margin = number * RISE;
-                let along = distance * (2 * number - COUNT + 1) / 2;
+                let along = distance * number;
                 let (x, y) = (middle_x + along, middle_y + along);
                 let (target, line) = match side {
                     Side::Top => (
@@ -402,8 +423,8 @@ fn steps(area: Area) -> impl Iterator<Item = Step> {
                 };
                 Step {
                     side,
-                    number: number as usize,
-                    margin: margin as u32,
+                    number,
+                    margin,
                     target,
                     line,
                 }
@@ -426,12 +447,16 @@ fn frame_picture(rotation: Rotation, area: Area) -> GrayImage {
     fill(&mut picture, x, y + height - LINE, width, LINE);
     fill(&mut picture, x, y, LINE, height);
     fill(&mut picture, x + width - LINE, y, LINE, height);
-    for step in steps(area) {
+    for step in steps(rotation, area) {
         let [x, y, width, height] = step.line;
         fill(&mut picture, x, y, width, height);
         let (x, y) = step.target;
         let (left, top) = (x - 3 * DIGIT_SCALE / 2, y - 5 * DIGIT_SCALE / 2);
-        draw_digit(&mut picture, left, top, step.number);
+        draw_digit(&mut picture, left, top, step.number.unsigned_abs() as usize);
+        if step.number < 0 {
+            let (left, top) = (left - 3 * DIGIT_SCALE, y - DIGIT_SCALE / 2);
+            fill(&mut picture, left, top, 2 * DIGIT_SCALE, DIGIT_SCALE);
+        }
     }
     let (x, y) = middle(area);
     fill(&mut picture, x - 20, y - 1, 41, LINE);
@@ -487,7 +512,7 @@ mod tests {
     fn calibrate(
         degrees: u16,
         panel: Calibration,
-        chosen: &[(Side, usize)],
+        chosen: &[(Side, i32)],
         finger: impl Fn(usize, Point) -> Point,
     ) -> (Outcome, Vec<Prompt>, TestDisplay, tempfile::TempDir) {
         let state = tempfile::tempdir().unwrap();
@@ -520,8 +545,8 @@ mod tests {
                 let targets = match prompt {
                     Prompt::Tap { target, .. } => vec![target],
                     Prompt::Check(area) => {
-                        let number = |&(side, number): &(Side, usize)| {
-                            let mut steps = steps(area);
+                        let number = |&(side, number): &(Side, i32)| {
+                            let mut steps = steps(rotation, area);
                             let is_chosen =
                                 |step: &Step| step.side == side && step.number == number;
                             pixel(steps.find(is_chosen).unwrap().target)
@@ -636,8 +661,9 @@ mod tests {
         // Changes the mind about the top
         let chosen = [
             (Side::Top, 1),
-            (Side::Left, 5),
-            (Side::Top, 3),
+            (Side::Left, 2),
+            (Side::Top, -2),
+            (Side::Right, -1),
             (Side::Bottom, 0),
         ];
         for degrees in [0, 180] {
@@ -649,8 +675,9 @@ mod tests {
             .unwrap();
             let (result, _, _, state) = calibrate(degrees, panel, &chosen, |_, point| point);
             let expected = Margins {
-                top: 15,
-                left: 25,
+                top: -16,
+                right: -8,
+                left: 16,
                 ..Margins::default()
             };
             assert_eq!(result.unwrap().unwrap().1, expected);
@@ -659,9 +686,39 @@ mod tests {
     }
 
     #[test]
+    fn tells_the_remaining_time_every_15_seconds() {
+        let mut announced = None;
+        let mut messages = vec![];
+        for tenths in (1..=500).rev() {
+            let remaining = Duration::from_millis(tenths * 100);
+            if is_news(remaining, announced) {
+                announced = Some(remaining);
+                messages.push(remaining.as_secs());
+            }
+        }
+        assert_eq!(messages, [50, 35, 20, 5]);
+    }
+
+    #[test]
+    fn only_offers_steps_on_the_display() {
+        // Its lower side is the one of the display
+        let area = SMALL.area(Rotation::None).unwrap();
+        let numbers = |side| -> Vec<i32> {
+            steps(Rotation::None, area)
+                .filter(|step| step.side == side)
+                .map(|step| step.number)
+                .collect()
+        };
+        assert_eq!(numbers(Side::Top), [-2, -1, 0, 1, 2]);
+        assert_eq!(numbers(Side::Bottom), [0, 1, 2]);
+    }
+
+    #[test]
     fn numbers_can_be_told_apart() {
         let area = SMALL.area(Rotation::None).unwrap();
-        let mut targets: Vec<_> = steps(area).map(|step| step.target).collect();
+        let mut targets: Vec<_> = steps(Rotation::None, area)
+            .map(|step| step.target)
+            .collect();
         targets.push(middle(area));
         for (i, a) in targets.iter().enumerate() {
             for b in &targets[..i] {

@@ -140,7 +140,7 @@ services.paperpi = {
 | `devtoolsPort` | `9222` | Port on the Pi to control the browser, see [Log in](#log-in) |
 | `touch.device` | finds one | Input device of the touch panel |
 | `touch.calibration` | last result | See [Calibrate the touch panel](#calibrate-the-touch-panel) |
-| `touch.margins` | last result | Pixels that the page leaves out at the `top`, `right`, `bottom` and `left` |
+| `touch.margins` | last result | Pixels that the page leaves out at the `top`, `right`, `bottom` and `left`. Negative numbers make it larger |
 | `refresh.fullIntervalSecs` | `180` | Seconds between full refreshes, or more |
 | `refresh.touchPartials` | `5` | Partial refreshes for touches until the next full one, or fewer |
 | `refresh.pagePartials` | `5` | The same for changes of the page itself |
@@ -175,9 +175,10 @@ order that the terminal asks for: first four at the bottom in the middle, then f
 across the touch panel. Each one disappears after its tap. All of the first four have to be
 below the touch panel.
 
-At last, a frame shows where the page will be, with numbered lines at each side. If the
-border of the touch panel hides a side, tap the lowest number there whose line you can see
-completely. Tap the cross in the middle to save, or press Ctrl-C to keep the old
+At last, a frame shows where the page will be, with lines from -2 to 2 at each
+side, 8 pixels apart. To move a side, for example because the border of the touch panel
+hides it, tap the number of the outermost line there that you can see completely. Tap the
+cross in the middle to save, or press Ctrl-C to keep the old
 calibration. The dashboard then starts again.
 
 It can take up to three minutes until the first crosses and until the dashboard is back,
