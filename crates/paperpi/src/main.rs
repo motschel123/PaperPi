@@ -176,7 +176,8 @@ fn explain(prompt: Prompt) {
         Prompt::Margin(side, pixels) => {
             say!("{side:?}: {pixels} pixels smaller");
         }
-        Prompt::Missed => {
+        Prompt::Missed(x, y) => {
+            say!("Nothing to tap at {x} from the left and {y} from the top.");
             say!("Tap a number, or the check mark in the middle");
         }
         Prompt::Accepted => {

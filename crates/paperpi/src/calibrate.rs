@@ -60,8 +60,9 @@ pub enum Prompt {
     Check(Area),
     /// The page leaves out this many pixels at a side, or reaches further if negative.
     Margin(Side, i32),
-    /// The tap was neither on the check mark nor on a number.
-    Missed,
+    /// The tap was neither on the check mark nor on a number, but at this pixel of the
+    /// display.
+    Missed(i32, i32),
     Accepted,
 }
 
@@ -240,19 +241,15 @@ impl<D: Display> Session<'_, D> {
             };
             let (width, height) = self.rotation.page_size();
             let Point { x, y } = self.rotation.panel_to_page(calibration.apply(touch));
-            let is_hit = |target: (i32, i32), max_distance: f32| {
-                let distance =
-                    (x * width as f32 - target.0 as f32).hypot(y * height as f32 - target.1 as f32);
-                distance <= max_distance
-            };
-            if is_hit(middle(area), BUTTON_SIZE as f32 / 2.0) {
+            let (x, y) = ((x * width as f32) as i32, (y * height as f32) as i32);
+            let (middle_x, middle_y) = middle(area);
+            if (x - middle_x).abs().max((y - middle_y).abs()) <= BUTTON_SIZE / 2 {
                 (self.prompt)(Prompt::Accepted);
                 self.update(&frame_picture(self.rotation, area, margins, true))?;
                 return Ok(Some(margins));
             }
-            let Some(step) = steps(self.rotation, area).find(|step| is_hit(step.target, MAX_ERROR))
-            else {
-                (self.prompt)(Prompt::Missed);
+            let Some(step) = steps(self.rotation, area).find(|step| step.is_hit(x, y)) else {
+                (self.prompt)(Prompt::Missed(x, y));
                 continue;
             };
             *side_of(&mut margins, step.side) = step.margin;
@@ -407,6 +404,16 @@ struct Step {
     target: (i32, i32),
     /// Left, top, width and height
     line: [i32; 4],
+    /// Reacts to taps, from the edge of the display to well behind the number. Left, top,
+    /// right and bottom
+    zone: [i32; 4],
+}
+
+impl Step {
+    fn is_hit(&self, x: i32, y: i32) -> bool {
+        let [left, top, right, bottom] = self.zone;
+        (left..right).contains(&x) && (top..bottom).contains(&y)
+    }
 }
 
 /// From -2 to 2 for every side, like a staircase that crosses it. Leaves out those that
@@ -414,6 +421,7 @@ struct Step {
 fn steps(rotation: Rotation, area: Area) -> impl Iterator<Item = Step> {
     const RISE: i32 = 8;
     const NUMBER_DISTANCE: i32 = 50;
+    const ZONE_DEPTH: i32 = 110;
 
     let (middle_x, middle_y) = middle(area);
     let [left, top, width, height] =
@@ -438,22 +446,27 @@ fn steps(rotation: Rotation, area: Area) -> impl Iterator<Item = Step> {
                 let margin = number * RISE;
                 let along = distance * number;
                 let (x, y) = (middle_x + along, middle_y + along);
-                let (target, line) = match side {
+                let half = distance / 2;
+                let (target, line, zone) = match side {
                     Side::Top => (
                         (x, top + NUMBER_DISTANCE),
                         [x - length / 2, top + margin, length, LINE],
+                        [x - half, 0, x + half, top + ZONE_DEPTH],
                     ),
                     Side::Bottom => (
                         (x, bottom - NUMBER_DISTANCE),
                         [x - length / 2, bottom - margin - LINE, length, LINE],
+                        [x - half, bottom - ZONE_DEPTH, x + half, page_height],
                     ),
                     Side::Left => (
                         (left + NUMBER_DISTANCE, y),
                         [left + margin, y - length / 2, LINE, length],
+                        [0, y - half, left + ZONE_DEPTH, y + half],
                     ),
                     Side::Right => (
                         (right - NUMBER_DISTANCE, y),
                         [right - margin - LINE, y - length / 2, LINE, length],
+                        [right - ZONE_DEPTH, y - half, page_width, y + half],
                     ),
                 };
                 Step {
@@ -462,6 +475,7 @@ fn steps(rotation: Rotation, area: Area) -> impl Iterator<Item = Step> {
                     margin,
                     target,
                     line,
+                    zone,
                 }
             })
         })
@@ -641,7 +655,7 @@ mod tests {
                         targets.push(pixel(middle(area)));
                         targets
                     }
-                    Prompt::Missed => {
+                    Prompt::Missed(..) => {
                         should_stop.store(true, Ordering::Relaxed);
                         vec![]
                     }
@@ -819,18 +833,25 @@ mod tests {
     }
 
     #[test]
-    fn numbers_can_be_told_apart() {
+    fn numbers_react_to_taps_around_them() {
         let area = SMALL.area(Rotation::None).unwrap();
-        let mut targets: Vec<_> = steps(Rotation::None, area)
-            .map(|step| step.target)
-            .collect();
-        targets.push(middle(area));
-        for (i, a) in targets.iter().enumerate() {
-            for b in &targets[..i] {
-                let distance = ((a.0 - b.0) as f32).hypot((a.1 - b.1) as f32);
-                assert!(distance > 2.0 * MAX_ERROR, "{a:?} {b:?}");
+        let hit = |x, y| -> Vec<_> {
+            steps(Rotation::None, area)
+                .filter(|step| step.is_hit(x, y))
+                .map(|step| (step.side, step.number))
+                .collect()
+        };
+        for step in steps(Rotation::None, area) {
+            let expected = [(step.side, step.number)];
+            let (x, y) = step.target;
+            for (dx, dy) in [(0, 0), (25, 25), (-25, 25), (25, -25), (-25, -25)] {
+                assert_eq!(hit(x + dx, y + dy), expected);
             }
+            let [left, top, width, height] = step.line;
+            assert_eq!(hit(left + width / 2, top + height / 2), expected);
         }
+        let (x, y) = middle(area);
+        assert_eq!(hit(x, y), []);
     }
 
     #[test]
@@ -840,7 +861,7 @@ mod tests {
             _ => point,
         });
         assert_eq!(result.unwrap(), None);
-        assert_eq!(prompts.last(), Some(&Prompt::Missed));
+        assert!(matches!(prompts.last(), Some(Prompt::Missed(..))));
         assert!(!display.has_power);
         assert_eq!(Calibration::load(state.path()).unwrap(), None);
     }
