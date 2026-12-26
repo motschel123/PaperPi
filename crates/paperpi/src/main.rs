@@ -165,7 +165,7 @@ fn explain(prompt: Prompt) {
             say!("The page will be inside the frame on the display ({area}).");
             say!("The lines at each side show where else the page could end. Tap the number of");
             say!("the outermost line that you can see completely, for every side to change.");
-            say!("Tap the cross in the middle to save, or press Ctrl-C to change nothing.");
+            say!("Tap the check mark in the middle to save, or press Ctrl-C to change nothing.");
         }
         Prompt::Margin(side, 0) => {
             say!("{side:?}: at the frame");
@@ -177,7 +177,10 @@ fn explain(prompt: Prompt) {
             say!("{side:?}: {pixels} pixels smaller");
         }
         Prompt::Missed => {
-            say!("Tap a number, or the cross in the middle");
+            say!("Tap a number, or the check mark in the middle");
+        }
+        Prompt::Accepted => {
+            say!("Accepted");
         }
     }
 }

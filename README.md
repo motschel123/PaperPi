@@ -177,12 +177,13 @@ below the touch panel.
 
 At last, a frame shows where the page will be, with lines from -2 to 2 at each
 side, 8 pixels apart. To move a side, for example because the border of the touch panel
-hides it, tap the number of the outermost line there that you can see completely. Tap the
-cross in the middle to save, or press Ctrl-C to keep the old
+hides it, tap the number of the outermost line there that you can see completely. The chosen
+numbers turn black. Tap the check mark in the middle to save, or press Ctrl-C to keep the old
 calibration. The dashboard then starts again.
 
 It can take up to three minutes until the first crosses and until the dashboard is back,
-as the panel needs a break between full refreshes.
+as the panel needs a break between full refreshes. The calibration itself may do
+more than the usual 10 partial refreshes in a row, so that every tap shows right away.
 
 The result is stored on the Pi. To keep it for a new SD card, add the lines that it prints
 to your NixOS settings.

@@ -39,14 +39,7 @@ const WAIT_MESSAGE_INTERVAL: Duration = Duration::from_secs(15);
 /// Cut the power of the display if nobody taps for this long.
 const SLEEP_AFTER: Duration = Duration::from_secs(20);
 
-/// Partial refreshes that have to stay possible, see `Session::has_spare_refresh`: twice
-/// all crosses again after wrong taps, the second crosses, and the frame.
-const RESERVED_FOR_FIRST: u32 = 4;
-/// All crosses again, and the frame.
-const RESERVED_FOR_SECOND: u32 = 2;
-
 const WHITE: Luma<u8> = Luma([255]);
-const BLACK: Luma<u8> = Luma([0]);
 
 /// What the user has to know or do.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -62,13 +55,14 @@ pub enum Prompt {
     },
     /// The taps don't fit to the crosses, so all of them are needed again.
     TapAgain,
-    /// The frame shows the result. A tap on the cross in its middle accepts it, and a tap on
-    /// a number moves a side of the page.
+    /// The frame shows the result. A tap on the check mark in its middle accepts it, and a tap
+    /// on a number moves a side of the page.
     Check(Area),
     /// The page leaves out this many pixels at a side, or reaches further if negative.
     Margin(Side, i32),
-    /// The tap was neither on the cross nor on a number.
+    /// The tap was neither on the check mark nor on a number.
     Missed,
+    Accepted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +86,8 @@ pub fn run(
     let mut session = Session {
         rotation: config.rotation,
         display,
+        last_refresh: LastRefresh::new(&config.state_dir),
+        interval: Duration::from_secs(config.refresh.full_interval_secs),
         shown: None,
         partials: 0,
         max_partials: config.refresh.touch_partials + config.refresh.page_partials,
@@ -100,7 +96,7 @@ pub fn run(
         should_stop,
         prompt,
     };
-    let result = session.calibrate(config);
+    let result = session.calibrate();
     session.display.sleep()?;
     let result = result?;
     if let Some((calibration, margins)) = result {
@@ -113,6 +109,9 @@ pub fn run(
 struct Session<'a, D> {
     rotation: Rotation,
     display: &'a mut D,
+    last_refresh: LastRefresh,
+    /// Between two full refreshes
+    interval: Duration,
     shown: Option<Frame>,
     /// Partial refreshes since the full one
     partials: u32,
@@ -128,45 +127,38 @@ impl<D: Display> Session<'_, D> {
         self.should_stop.load(Ordering::Relaxed)
     }
 
-    fn calibrate(&mut self, config: &Config) -> Result<Option<(Calibration, Margins)>> {
-        let last_refresh = LastRefresh::new(&config.state_dir);
-        if !self.wait_for_panel(config, &last_refresh)? {
+    fn calibrate(&mut self) -> Result<Option<(Calibration, Margins)>> {
+        if !self.wait_for_panel()? {
             return Ok(None);
         }
-
-        last_refresh.is_now()?;
-        self.show(&targets_picture(self.rotation, &FIRST_TARGETS, 0))?;
-        last_refresh.is_now()?;
-        let Some((_, area)) = self.measure(&FIRST_TARGETS, RESERVED_FOR_FIRST)? else {
+        let Some((_, area)) = self.measure(&FIRST_TARGETS)? else {
             return Ok(None);
         };
-
         let (width, height) = self.rotation.page_size();
         let targets = SECOND_TARGETS.map(|Point { x, y }| Point {
             x: (area.x as f32 + x * area.width as f32) / width as f32,
             y: (area.y as f32 + y * area.height as f32) / height as f32,
         });
-        self.show(&targets_picture(self.rotation, &targets, 0))?;
-        let Some((calibration, area)) = self.measure(&targets, RESERVED_FOR_SECOND)? else {
+        let Some((calibration, area)) = self.measure(&targets)? else {
             return Ok(None);
         };
-
-        self.show(&frame_picture(self.rotation, area))?;
         let margins = self.check(calibration, area)?;
         Ok(margins.map(|margins| (calibration, margins)))
     }
 
+    /// Until the next full refresh is possible.
+    fn remaining_break(&self) -> Result<Duration> {
+        let elapsed = self.last_refresh.elapsed()?;
+        Ok(elapsed.map_or(Duration::ZERO, |elapsed| {
+            self.interval.saturating_sub(elapsed)
+        }))
+    }
+
     /// Returns whether to go on.
-    fn wait_for_panel(&mut self, config: &Config, last_refresh: &LastRefresh) -> Result<bool> {
-        let interval = Duration::from_secs(config.refresh.full_interval_secs);
-        let remaining = || -> Result<Duration> {
-            Ok(last_refresh
-                .elapsed()?
-                .map_or(Duration::ZERO, |elapsed| interval.saturating_sub(elapsed)))
-        };
+    fn wait_for_panel(&mut self) -> Result<bool> {
         let mut announced = None;
         while !self.is_stopped() {
-            let wait = remaining()?;
+            let wait = self.remaining_break()?;
             if wait.is_zero() {
                 break;
             }
@@ -182,71 +174,98 @@ impl<D: Display> Session<'_, D> {
     /// Shows something new to look at.
     fn show(&mut self, picture: &GrayImage) -> Result<()> {
         (self.prompt)(Prompt::Drawing);
-        self.draw(picture)?;
+        self.update(picture)?;
         // Of someone who was too early
         while self.touches.try_recv().is_ok() {}
         Ok(())
     }
 
-    /// The first picture gets a full refresh.
-    fn draw(&mut self, picture: &GrayImage) -> Result<()> {
-        let new = Frame::from_gray(&self.rotation.page_to_panel(picture.clone()))?;
-        self.has_power = true;
-        match &self.shown {
-            None => self.display.full(&new)?,
-            Some(old) => {
-                if let Some(change) = old.change_to(&new) {
-                    self.partials += 1;
-                    self.display.partial(old, &new, change.region)?;
-                }
-            }
+    /// Unlike the dashboard, this may do more partial refreshes than the limit, so that every
+    /// tap has a visible effect without a break of minutes. It makes up for that with a full
+    /// refresh as soon as one is possible, and the dashboard starts with one, too.
+    fn update(&mut self, picture: &GrayImage) -> Result<()> {
+        let new = self.frame(picture)?;
+        let is_due = self.partials >= self.max_partials && self.remaining_break()?.is_zero();
+        if self.shown.is_none() || is_due {
+            self.full(new)
+        } else {
+            self.partial(new)
         }
+    }
+
+    fn frame(&self, picture: &GrayImage) -> Result<Frame> {
+        Ok(Frame::from_gray(
+            &self.rotation.page_to_panel(picture.clone()),
+        )?)
+    }
+
+    fn full(&mut self, new: Frame) -> Result<()> {
+        self.last_refresh.is_now()?;
+        self.has_power = true;
+        self.display.full(&new)?;
+        self.last_refresh.is_now()?;
+        self.partials = 0;
         self.shown = Some(new);
         Ok(())
     }
 
-    /// Whether a partial refresh is possible that isn't strictly needed. The panel only
-    /// allows a few until the next full one.
-    fn has_spare_refresh(&self, reserved: u32) -> bool {
-        self.partials + 1 + reserved <= self.max_partials
+    fn partial(&mut self, new: Frame) -> Result<()> {
+        if let Some(old) = &self.shown
+            && let Some(change) = old.change_to(&new)
+        {
+            self.partials += 1;
+            self.has_power = true;
+            self.display.partial(old, &new, change.region)?;
+            self.shown = Some(new);
+        }
+        Ok(())
+    }
+
+    fn sleep(&mut self) -> Result<()> {
+        if self.has_power {
+            self.has_power = false;
+            self.display.sleep()?;
+        }
+        Ok(())
     }
 
     /// Waits until someone accepts the frame, and returns the chosen margins.
     fn check(&mut self, calibration: Calibration, area: Area) -> Result<Option<Margins>> {
-        (self.prompt)(Prompt::Check(area));
         let mut margins = Margins::default();
+        self.show(&frame_picture(self.rotation, area, margins, false))?;
+        (self.prompt)(Prompt::Check(area));
         loop {
             let Some(touch) = self.tap()? else {
                 return Ok(None);
             };
             let (width, height) = self.rotation.page_size();
             let Point { x, y } = self.rotation.panel_to_page(calibration.apply(touch));
-            let is_hit = |target: (i32, i32)| {
+            let is_hit = |target: (i32, i32), max_distance: f32| {
                 let distance =
                     (x * width as f32 - target.0 as f32).hypot(y * height as f32 - target.1 as f32);
-                distance <= MAX_ERROR
+                distance <= max_distance
             };
-            if is_hit(middle(area)) {
+            if is_hit(middle(area), BUTTON_SIZE as f32 / 2.0) {
+                (self.prompt)(Prompt::Accepted);
+                self.update(&frame_picture(self.rotation, area, margins, true))?;
                 return Ok(Some(margins));
             }
-            let Some(step) = steps(self.rotation, area).find(|step| is_hit(step.target)) else {
+            let Some(step) = steps(self.rotation, area).find(|step| is_hit(step.target, MAX_ERROR))
+            else {
                 (self.prompt)(Prompt::Missed);
                 continue;
             };
-            *match step.side {
-                Side::Top => &mut margins.top,
-                Side::Right => &mut margins.right,
-                Side::Bottom => &mut margins.bottom,
-                Side::Left => &mut margins.left,
-            } = step.margin;
+            *side_of(&mut margins, step.side) = step.margin;
             (self.prompt)(Prompt::Margin(step.side, step.margin));
+            self.update(&frame_picture(self.rotation, area, margins, false))?;
         }
     }
 
     /// Asks for a tap on each target, until they fit together. Targets disappear once they
     /// were tapped.
-    fn measure(&mut self, targets: &[Point], reserved: u32) -> Result<Option<(Calibration, Area)>> {
+    fn measure(&mut self, targets: &[Point]) -> Result<Option<(Calibration, Area)>> {
         loop {
+            self.show(&targets_picture(self.rotation, targets, 0))?;
             let mut pairs = vec![];
             for (i, &target) in targets.iter().enumerate() {
                 (self.prompt)(Prompt::Tap {
@@ -259,8 +278,8 @@ impl<D: Display> Session<'_, D> {
                 };
                 pairs.push((touch, self.rotation.page_to_panel_point(target)));
                 // The next picture replaces the last one anyway
-                if i + 1 < targets.len() && self.has_spare_refresh(reserved) {
-                    self.draw(&targets_picture(self.rotation, targets, i + 1))?;
+                if i + 1 < targets.len() {
+                    self.update(&targets_picture(self.rotation, targets, i + 1))?;
                 }
             }
             if let Some(calibration) = Calibration::fit(&pairs)
@@ -270,7 +289,6 @@ impl<D: Display> Session<'_, D> {
                 return Ok(Some((calibration, area)));
             }
             (self.prompt)(Prompt::TapAgain);
-            self.draw(&targets_picture(self.rotation, targets, 0))?;
         }
     }
 
@@ -293,9 +311,8 @@ impl<D: Display> Session<'_, D> {
                 }
                 Ok(_) => {} // the end of a touch from before
                 Err(RecvTimeoutError::Timeout) => {
-                    if self.has_power && start.elapsed() >= SLEEP_AFTER {
-                        self.has_power = false;
-                        self.display.sleep()?;
+                    if start.elapsed() >= SLEEP_AFTER {
+                        self.sleep()?;
                     }
                 }
                 Err(RecvTimeoutError::Disconnected) => return Err("there is no touch panel".into()),
@@ -305,17 +322,35 @@ impl<D: Display> Session<'_, D> {
     }
 }
 
+fn side_of(margins: &mut Margins, side: Side) -> &mut i32 {
+    match side {
+        Side::Top => &mut margins.top,
+        Side::Right => &mut margins.right,
+        Side::Bottom => &mut margins.bottom,
+        Side::Left => &mut margins.left,
+    }
+}
+
 /// Whether to tell about the remaining time, given what was told last.
 fn is_news(remaining: Duration, announced: Option<Duration>) -> bool {
     announced.is_none_or(|last| remaining + WAIT_MESSAGE_INTERVAL <= last)
 }
 
 fn fill(picture: &mut GrayImage, x: i32, y: i32, width: i32, height: i32) {
+    change(picture, [x, y, width, height], |_| 0);
+}
+
+fn invert(picture: &mut GrayImage, x: i32, y: i32, width: i32, height: i32) {
+    change(picture, [x, y, width, height], |gray| 255 - gray);
+}
+
+/// Leaves out what is beyond the picture.
+fn change(picture: &mut GrayImage, [x, y, width, height]: [i32; 4], new: fn(u8) -> u8) {
     for (x, y) in (y..y + height).flat_map(|y| (x..x + width).map(move |x| (x, y))) {
         if let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y))
-            && let Some(pixel) = picture.get_pixel_mut_checked(x, y)
+            && let Some(Luma([gray])) = picture.get_pixel_mut_checked(x, y)
         {
-            *pixel = BLACK;
+            *gray = new(*gray);
         }
     }
 }
@@ -439,29 +474,67 @@ fn middle(area: Area) -> (i32, i32) {
     (x as i32, y as i32)
 }
 
-fn frame_picture(rotation: Rotation, area: Area) -> GrayImage {
+/// Of the check mark
+const BUTTON_SIZE: i32 = 64;
+
+/// The chosen numbers are white on black, and the check mark as well once it is accepted.
+fn frame_picture(
+    rotation: Rotation,
+    area: Area,
+    mut margins: Margins,
+    is_accepted: bool,
+) -> GrayImage {
     let (page_width, page_height) = rotation.page_size();
     let mut picture = GrayImage::from_pixel(page_width, page_height, WHITE);
     let [x, y, width, height] = [area.x, area.y, area.width, area.height].map(|size| size as i32);
-    fill(&mut picture, x, y, width, LINE);
-    fill(&mut picture, x, y + height - LINE, width, LINE);
-    fill(&mut picture, x, y, LINE, height);
-    fill(&mut picture, x + width - LINE, y, LINE, height);
+    draw_frame(&mut picture, x, y, width, height);
     for step in steps(rotation, area) {
         let [x, y, width, height] = step.line;
         fill(&mut picture, x, y, width, height);
         let (x, y) = step.target;
         let (left, top) = (x - 3 * DIGIT_SCALE / 2, y - 5 * DIGIT_SCALE / 2);
         draw_digit(&mut picture, left, top, step.number.unsigned_abs() as usize);
+        let mut sign = 0;
         if step.number < 0 {
-            let (left, top) = (left - 3 * DIGIT_SCALE, y - DIGIT_SCALE / 2);
-            fill(&mut picture, left, top, 2 * DIGIT_SCALE, DIGIT_SCALE);
+            sign = 3 * DIGIT_SCALE;
+            let top = y - DIGIT_SCALE / 2;
+            fill(&mut picture, left - sign, top, 2 * DIGIT_SCALE, DIGIT_SCALE);
+        }
+        if *side_of(&mut margins, step.side) == step.margin {
+            const SPACE: i32 = 7;
+            let (left, top) = (left - sign - SPACE, top - SPACE);
+            let (width, height) = (3 * DIGIT_SCALE + sign, 5 * DIGIT_SCALE);
+            invert(
+                &mut picture,
+                left,
+                top,
+                width + 2 * SPACE,
+                height + 2 * SPACE,
+            );
         }
     }
+
     let (x, y) = middle(area);
-    fill(&mut picture, x - 20, y - 1, 41, LINE);
-    fill(&mut picture, x - 1, y - 20, LINE, 41);
+    let (left, top) = (x - BUTTON_SIZE / 2, y - BUTTON_SIZE / 2);
+    draw_frame(&mut picture, left, top, BUTTON_SIZE, BUTTON_SIZE);
+    // A short stroke down, and a long one up
+    for i in 0..12 {
+        fill(&mut picture, x - 20 + i, y + i, 7, 7);
+    }
+    for i in 0..24 {
+        fill(&mut picture, x - 9 + i, y + 11 - i, 7, 7);
+    }
+    if is_accepted {
+        invert(&mut picture, left, top, BUTTON_SIZE, BUTTON_SIZE);
+    }
     picture
+}
+
+fn draw_frame(picture: &mut GrayImage, x: i32, y: i32, width: i32, height: i32) {
+    fill(picture, x, y, width, LINE);
+    fill(picture, x, y + height - LINE, width, LINE);
+    fill(picture, x, y, LINE, height);
+    fill(picture, x + width - LINE, y, LINE, height);
 }
 
 #[cfg(test)]
@@ -476,13 +549,14 @@ mod tests {
     #[derive(Default)]
     struct TestDisplay {
         shown: Option<Frame>,
-        partials: u32,
+        /// Partial refreshes after each full one
+        partials: Vec<u32>,
         has_power: bool,
     }
 
     impl Display for TestDisplay {
         fn full(&mut self, new: &Frame) -> Result<()> {
-            assert!(self.shown.is_none(), "two full refreshes");
+            self.partials.push(0);
             self.shown = Some(new.clone());
             self.has_power = true;
             Ok(())
@@ -493,7 +567,8 @@ mod tests {
             assert!(shown == old);
             shown.paste(&new.crop(region), region);
             assert!(shown == new);
-            self.partials += 1;
+            let partials = self.partials.last_mut().unwrap();
+            *partials += 1;
             self.has_power = true;
             Ok(())
         }
@@ -515,9 +590,20 @@ mod tests {
         chosen: &[(Side, i32)],
         finger: impl Fn(usize, Point) -> Point,
     ) -> (Outcome, Vec<Prompt>, TestDisplay, tempfile::TempDir) {
+        calibrate_with_interval(180, degrees, panel, chosen, finger)
+    }
+
+    fn calibrate_with_interval(
+        interval_secs: u64,
+        degrees: u16,
+        panel: Calibration,
+        chosen: &[(Side, i32)],
+        finger: impl Fn(usize, Point) -> Point,
+    ) -> (Outcome, Vec<Prompt>, TestDisplay, tempfile::TempDir) {
         let state = tempfile::tempdir().unwrap();
         let config: Config = serde_json::from_value(json!({
             "url": "", "browser": "", "stateDir": state.path(), "rotation": degrees,
+            "refresh": {"fullIntervalSecs": interval_secs},
         }))
         .unwrap();
         let rotation = config.rotation;
@@ -590,8 +676,8 @@ mod tests {
             let (found, margins) = result.unwrap().unwrap();
             assert_close(found, panel, 1.0);
             assert_eq!(margins, Margins::default());
-            // Three crosses, the second ones, four crosses, the frame
-            assert_eq!(display.partials, 9);
+            // Three crosses, the second ones, four crosses, the frame, the check mark
+            assert_eq!(display.partials, [10]);
             assert!(!display.has_power);
             assert!(!prompts.contains(&Prompt::TapAgain));
             assert_eq!(Calibration::load(state.path()).unwrap(), Some(found));
@@ -625,7 +711,7 @@ mod tests {
     }
 
     #[test]
-    fn asks_again_after_wrong_taps_within_the_limit_of_the_panel() {
+    fn crosses_also_disappear_after_wrong_taps() {
         // The first tap of every round, with one and with two wrong rounds
         for wrong in [
             vec![1],
@@ -652,8 +738,25 @@ mod tests {
                 .filter(|prompt| **prompt == Prompt::TapAgain)
                 .count();
             assert_eq!(again, wrong.len(), "{wrong:?}");
-            assert!(display.partials <= 10, "{wrong:?}: {}", display.partials);
+            // One refresh per cross, as the last one goes along with the next picture. Then
+            // the check mark
+            let taps = prompts
+                .iter()
+                .filter(|prompt| matches!(prompt, Prompt::Tap { .. }))
+                .count();
+            assert_eq!(display.partials, [taps as u32 + 1], "{wrong:?}");
         }
+    }
+
+    #[test]
+    fn makes_up_for_many_partial_refreshes_once_it_can() {
+        let wrong = |tap, point| match tap {
+            2 | 6 => Point { x: 0.1, y: 0.1 },
+            _ => point,
+        };
+        let (result, _, display, _) = calibrate_with_interval(0, 0, SMALL, &[], wrong);
+        assert_close(result.unwrap().unwrap().0, SMALL, 1.0);
+        assert_eq!(display.partials, [10, 7]);
     }
 
     #[test]
@@ -673,7 +776,7 @@ mod tests {
                 &corners.map(|touch| (touch, rotation.page_to_panel_point(SMALL.apply(touch)))),
             )
             .unwrap();
-            let (result, _, _, state) = calibrate(degrees, panel, &chosen, |_, point| point);
+            let (result, _, display, state) = calibrate(degrees, panel, &chosen, |_, point| point);
             let expected = Margins {
                 top: -16,
                 right: -8,
@@ -681,6 +784,8 @@ mod tests {
                 ..Margins::default()
             };
             assert_eq!(result.unwrap().unwrap().1, expected);
+            // Every tap but the one on the 0 that was chosen already
+            assert_eq!(display.partials, [14]);
             assert_eq!(Margins::load(state.path()).unwrap(), Some(expected));
         }
     }
