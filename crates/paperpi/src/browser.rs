@@ -3,11 +3,12 @@
 use std::collections::VecDeque;
 use std::error::Error;
 use std::fs;
-use std::io;
+use std::io::{self, BufRead, BufReader};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::thread::sleep;
+use std::sync::mpsc::{RecvTimeoutError, channel};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
@@ -23,6 +24,8 @@ type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 /// Starting takes long on a Raspberry Pi, the first time in particular.
 const START_TIMEOUT: Duration = Duration::from_secs(60);
+/// To explain why the browser didn't start.
+const MAX_MESSAGES: usize = 20;
 const MAX_CACHE_BYTES: u32 = 50_000_000;
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// A finger that rests this long before it lifts doesn't throw the page.
@@ -104,12 +107,9 @@ impl Drop for Process {
 impl Browser {
     /// Starts the browser and opens the page.
     pub fn start(options: &Options) -> Result<Self> {
-        let port_file = options.profile_dir.join("DevToolsActivePort");
         fs::create_dir_all(&options.profile_dir)?;
-        let _ = fs::remove_file(&port_file); // from the last start
-
         let mut process = Process(spawn(options)?);
-        let address = wait_for_address(&mut process.0, &port_file)?;
+        let address = wait_for_address(&mut process.0)?;
         let stream = TcpStream::connect(address.split('/').next().unwrap_or_default())?;
         stream.set_nodelay(true)?;
         let (socket, _) = tungstenite::client(format!("ws://{address}"), stream)
@@ -343,7 +343,7 @@ fn spawn(options: &Options) -> Result<Child> {
         ])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     if let Some(dir) = options.cache_dir {
         command
             .arg(format!("--disk-cache-dir={}", dir.display()))
@@ -355,21 +355,34 @@ fn spawn(options: &Options) -> Result<Child> {
         .map_err(|error| format!("cannot start {name}: {error}").into())
 }
 
-/// Address of the WebSocket, without the protocol.
-fn wait_for_address(process: &mut Child, port_file: &Path) -> Result<String> {
-    let start = Instant::now();
-    while start.elapsed() < START_TIMEOUT {
-        if let Some(status) = process.try_wait()? {
-            return Err(format!("the browser didn't start: {status}").into());
+/// Address of the WebSocket, without the protocol. The browser prints it once it is ready.
+fn wait_for_address(process: &mut Child) -> Result<String> {
+    let output = BufReader::new(process.stderr.take().ok_or("the browser has no output")?);
+    let (sender, lines) = channel();
+    thread::spawn(move || {
+        // Reads on after the start, or the browser would block once the pipe is full
+        for line in output.split(b'\n').map_while(io::Result::ok) {
+            let _ = sender.send(String::from_utf8_lossy(&line).into_owned());
         }
-        // Two lines, port and path. The file can be there before its content.
-        let content = fs::read_to_string(port_file).unwrap_or_default();
-        if let Some((port, path)) = content.split_once('\n')
-            && !path.is_empty()
-        {
-            return Ok(format!("127.0.0.1:{port}{}", path.trim_end()));
+    });
+
+    let deadline = Instant::now() + START_TIMEOUT;
+    let mut messages = VecDeque::new();
+    let problem = loop {
+        match lines.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(line) => {
+                if let Some((_, address)) = line.split_once("DevTools listening on ws://") {
+                    return Ok(address.trim_end().into());
+                }
+                messages.push_back(line);
+                if messages.len() > MAX_MESSAGES {
+                    messages.pop_front();
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => break "took too long to start",
+            Err(RecvTimeoutError::Disconnected) => break "didn't start",
         }
-        sleep(Duration::from_millis(50));
-    }
-    Err("the browser took too long to start".into())
+    };
+    let messages = messages.make_contiguous().join("\n");
+    Err(format!("the browser {problem}. Its last messages:\n{messages}").into())
 }
