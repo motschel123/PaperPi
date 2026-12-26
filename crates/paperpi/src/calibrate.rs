@@ -1,7 +1,7 @@
 //! Finds out where the touch panel sits, by asking for taps on crosses.
 
 use std::error::Error;
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -35,7 +35,15 @@ const SECOND_TARGETS: [Point; 5] = [
 ];
 /// About 7 mm. A finger isn't more precise than about half of that.
 const MAX_ERROR: f32 = 25.0;
+/// Between a tap and what all others say about its position, about 8 mm.
+const MAX_OUTLIER: f32 = 30.0;
+/// Between two taps on the same cross that miss it for the same reason.
+const SAME_TAP: f32 = 15.0;
+/// How often to ask for single crosses before all of them are needed again.
+const MAX_RETRIES: usize = 3;
 const TICK: Duration = Duration::from_millis(100);
+/// After a tap, as some touch panels report another one when the finger leaves.
+const TAP_BREAK: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 500 });
 const WAIT_MESSAGE_INTERVAL: Duration = Duration::from_secs(15);
 /// Cut the power of the display if nobody taps for this long.
 const SLEEP_AFTER: Duration = Duration::from_secs(20);
@@ -56,11 +64,16 @@ pub enum Prompt {
     },
     /// The taps don't fit to the crosses, so all of them are needed again.
     TapAgain,
+    /// One tap doesn't fit to the others, so only this one is needed again.
+    TapOneAgain,
+    /// The largest distance in pixels between a tap and its cross.
+    Precision(f32),
     /// The frame shows the result. A tap on the check mark in its middle accepts it, and a tap
     /// on a number moves a side of the page.
     Check(Area),
     /// The page leaves out this many pixels at a side, or reaches further if negative.
-    Margin(Side, i32),
+    /// Also tells which pixel was tapped.
+    Margin(Side, i32, (i32, i32)),
     /// The tap was neither on the check mark nor on a number, but at this pixel of the
     /// display.
     Missed(i32, i32),
@@ -94,6 +107,7 @@ pub fn run(
         partials: 0,
         max_partials: config.refresh.touch_partials + config.refresh.page_partials,
         has_power: false,
+        last_tap: None,
         touches,
         should_stop,
         prompt,
@@ -108,6 +122,9 @@ pub fn run(
     Ok(result)
 }
 
+/// A position on the touch panel, and one on the display.
+type Pair = (Point, Point);
+
 struct Session<'a, D> {
     rotation: Rotation,
     display: &'a mut D,
@@ -119,6 +136,7 @@ struct Session<'a, D> {
     partials: u32,
     max_partials: u32,
     has_power: bool,
+    last_tap: Option<Instant>,
     touches: &'a Receiver<Touch>,
     should_stop: &'a AtomicBool,
     prompt: &'a mut dyn FnMut(Prompt),
@@ -133,7 +151,7 @@ impl<D: Display> Session<'_, D> {
         if !self.wait_for_panel()? {
             return Ok(None);
         }
-        let Some((_, area)) = self.measure(&FIRST_TARGETS)? else {
+        let Some((first_pairs, _, area)) = self.measure(&FIRST_TARGETS, &[])? else {
             return Ok(None);
         };
         let (width, height) = self.rotation.page_size();
@@ -141,9 +159,10 @@ impl<D: Display> Session<'_, D> {
             x: (area.x as f32 + x * area.width as f32) / width as f32,
             y: (area.y as f32 + y * area.height as f32) / height as f32,
         });
-        let Some((calibration, area)) = self.measure(&targets)? else {
+        let Some((pairs, calibration, area)) = self.measure(&targets, &first_pairs)? else {
             return Ok(None);
         };
+        (self.prompt)(Prompt::Precision(calibration.error(&pairs)));
         let margins = self.check(calibration, area)?;
         Ok(margins.map(|margins| (calibration, margins)))
     }
@@ -177,9 +196,16 @@ impl<D: Display> Session<'_, D> {
     fn show(&mut self, picture: &GrayImage) -> Result<()> {
         (self.prompt)(Prompt::Drawing);
         self.update(picture)?;
-        // Of someone who was too early
-        while self.touches.try_recv().is_ok() {}
+        self.ignore_early_touches();
         Ok(())
+    }
+
+    /// Drops everything since the last tap: echoes of it, and taps on the old picture.
+    fn ignore_early_touches(&self) {
+        if let Some(last_tap) = self.last_tap {
+            std::thread::sleep(TAP_BREAK.saturating_sub(last_tap.elapsed()));
+        }
+        while self.touches.try_recv().is_ok() {}
     }
 
     /// Unlike the dashboard, this may do more partial refreshes than the limit, so that every
@@ -250,44 +276,88 @@ impl<D: Display> Session<'_, D> {
                 return Ok(Some(margins));
             }
             let Some(step) = tapped_step(self.rotation, area, x, y) else {
+                self.ignore_early_touches();
                 (self.prompt)(Prompt::Missed(x, y));
                 continue;
             };
             *side_of(&mut margins, step.side) = step.margin;
-            (self.prompt)(Prompt::Margin(step.side, step.margin));
             self.update(&frame_picture(self.rotation, area, margins, false))?;
+            self.ignore_early_touches();
+            (self.prompt)(Prompt::Margin(step.side, step.margin, (x, y)));
         }
     }
 
-    /// Asks for a tap on each target, until they fit together. Targets disappear once they
-    /// were tapped.
-    fn measure(&mut self, targets: &[Point]) -> Result<Option<(Calibration, Area)>> {
+    /// Asks for a tap on each target, until they fit together and to the `known` ones. Targets
+    /// disappear once they were tapped. Returns all pairs that fit, with the result.
+    fn measure(
+        &mut self,
+        targets: &[Point],
+        known: &[Pair],
+    ) -> Result<Option<(Vec<Pair>, Calibration, Area)>> {
         loop {
-            self.show(&targets_picture(self.rotation, targets, 0))?;
+            self.show(&targets_picture(self.rotation, targets, 0..targets.len()))?;
             let mut pairs = vec![];
-            for (i, &target) in targets.iter().enumerate() {
-                (self.prompt)(Prompt::Tap {
-                    number: i + 1,
-                    total: targets.len(),
-                    target,
-                });
-                let Some(touch) = self.tap()? else {
+            for i in 0..targets.len() {
+                let Some(pair) = self.tap_on(targets, i)? else {
                     return Ok(None);
                 };
-                pairs.push((touch, self.rotation.page_to_panel_point(target)));
+                pairs.push(pair);
                 // The next picture replaces the last one anyway
                 if i + 1 < targets.len() {
-                    self.update(&targets_picture(self.rotation, targets, i + 1))?;
+                    let picture = targets_picture(self.rotation, targets, i + 1..targets.len());
+                    self.update(&picture)?;
+                    self.ignore_early_touches();
                 }
             }
+
+            pairs.extend(known);
+            let mut retries = 0;
+            // Three others always fit together, and don't tell which one is wrong
+            while pairs.len() > 4
+                && retries < MAX_RETRIES
+                && let Some((i, distance)) = Calibration::outlier(&pairs)
+                && distance > MAX_OUTLIER
+            {
+                if i >= targets.len() {
+                    pairs.remove(i);
+                    continue;
+                }
+                retries += 1;
+                (self.prompt)(Prompt::TapOneAgain);
+                self.show(&targets_picture(self.rotation, targets, i..i + 1))?;
+                let Some(pair) = self.tap_on(targets, i)? else {
+                    return Ok(None);
+                };
+                let is_same = Calibration::fit(&pairs).is_some_and(|calibration| {
+                    calibration.error(&[(pair.0, calibration.apply(pairs[i].0))]) <= SAME_TAP
+                });
+                pairs[i] = pair;
+                if is_same {
+                    // No accident, so the touch panel isn't more precise there
+                    break;
+                }
+            }
+
             if let Some(calibration) = Calibration::fit(&pairs)
                 && calibration.error(&pairs) <= MAX_ERROR
                 && let Ok(area) = calibration.area(self.rotation)
             {
-                return Ok(Some((calibration, area)));
+                return Ok(Some((pairs, calibration, area)));
             }
             (self.prompt)(Prompt::TapAgain);
         }
+    }
+
+    /// `None` if stopped.
+    fn tap_on(&mut self, targets: &[Point], i: usize) -> Result<Option<Pair>> {
+        let target = targets[i];
+        (self.prompt)(Prompt::Tap {
+            number: i + 1,
+            total: targets.len(),
+            target,
+        });
+        let touch = self.tap()?;
+        Ok(touch.map(|touch| (touch, self.rotation.page_to_panel_point(target))))
     }
 
     /// The average position of the next touch, or `None` if stopped.
@@ -302,6 +372,7 @@ impl<D: Display> Session<'_, D> {
                     let average = |of: fn(&Point) -> f32| {
                         points.iter().map(of).sum::<f32>() / points.len() as f32
                     };
+                    self.last_tap = Some(Instant::now());
                     return Ok(Some(Point {
                         x: average(|point| point.x),
                         y: average(|point| point.y),
@@ -383,13 +454,14 @@ fn draw_digit(picture: &mut GrayImage, x: i32, y: i32, digit: usize) {
     }
 }
 
-/// Leaves out the first `done` targets.
-fn targets_picture(rotation: Rotation, targets: &[Point], done: usize) -> GrayImage {
+/// Only shows some of the targets, with the numbers that they have among all.
+fn targets_picture(rotation: Rotation, targets: &[Point], shown: Range<usize>) -> GrayImage {
     let (width, height) = rotation.page_size();
     let mut picture = GrayImage::from_pixel(width, height, WHITE);
-    for (i, &target) in targets.iter().enumerate().skip(done) {
+    for (i, &target) in targets.iter().enumerate().take(shown.end).skip(shown.start) {
         let (x, y) = draw_cross(&mut picture, target);
-        draw_digit(&mut picture, x + 10, y - 35, i + 1);
+        // Not too close, or fingers aim between the number and the cross
+        draw_digit(&mut picture, x + 35, y - 5 * DIGIT_SCALE / 2, i + 1);
     }
     picture
 }
@@ -418,14 +490,14 @@ impl Step {
     }
 }
 
-/// From -2 to 6 for every side, like a staircase that crosses it. Leaves out those that
+/// From -2 to 4 for every side, like a staircase that crosses it. Leaves out those that
 /// aren't on the display.
 fn steps(rotation: Rotation, area: Area) -> impl Iterator<Item = Step> {
     const RISE: i32 = 8;
-    const NUMBERS: RangeInclusive<i32> = -2..=6;
-    const MIDDLE_NUMBER: i32 = 2;
-    const NUMBER_DISTANCE: i32 = 80;
-    const ZONE_DEPTH: i32 = 130;
+    const NUMBERS: RangeInclusive<i32> = -2..=4;
+    const MIDDLE_NUMBER: i32 = 1;
+    const NUMBER_DISTANCE: i32 = 65;
+    const ZONE_DEPTH: i32 = 120;
 
     let (middle_x, middle_y) = middle(area);
     let [left, top, width, height] =
@@ -433,7 +505,7 @@ fn steps(rotation: Rotation, area: Area) -> impl Iterator<Item = Step> {
     let (right, bottom) = (left + width, top + height);
     let (page_width, page_height) = rotation.page_size();
     let (page_width, page_height) = (page_width as i32, page_height as i32);
-    let distance = (width.min(height) / 10).min(60);
+    let distance = (width.min(height) / 8).min(75);
     let length = distance - 10;
 
     [Side::Top, Side::Right, Side::Bottom, Side::Left]
@@ -564,6 +636,7 @@ fn draw_frame(picture: &mut GrayImage, x: i32, y: i32, width: i32, height: i32) 
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::sync::mpsc::channel;
 
     use rusty_waveshare_drivers::epd13in3k::Region;
@@ -640,6 +713,7 @@ mod tests {
         let (sender, touches) = channel();
         let mut prompts = vec![];
         let mut taps = 0;
+        let mut last_targets = VecDeque::new();
         let should_stop = AtomicBool::new(false);
         let mut display = TestDisplay::default();
         let result = run(
@@ -653,29 +727,30 @@ mod tests {
                     x: x as f32 / width as f32,
                     y: y as f32 / height as f32,
                 };
-                let targets = match prompt {
-                    Prompt::Tap { target, .. } => vec![target],
-                    Prompt::Check(area) => {
-                        let number = |&(side, number): &(Side, i32)| {
-                            let mut steps = steps(rotation, area);
-                            let is_chosen =
-                                |step: &Step| step.side == side && step.number == number;
-                            pixel(steps.find(is_chosen).unwrap().target)
-                        };
-                        let mut targets: Vec<_> = chosen.iter().map(number).collect();
-                        targets.push(pixel(middle(area)));
-                        targets
-                    }
+                if let Prompt::Check(area) = prompt {
+                    let number = |&(side, number): &(Side, i32)| {
+                        let is_chosen = |step: &Step| step.side == side && step.number == number;
+                        let step = steps(rotation, area).find(is_chosen).unwrap();
+                        pixel(step.target)
+                    };
+                    last_targets = chosen.iter().map(number).collect();
+                    last_targets.push_back(pixel(middle(area)));
+                }
+                let target = match prompt {
+                    Prompt::Tap { target, .. } => Some(target),
+                    Prompt::Check(_) | Prompt::Margin(..) => last_targets.pop_front(),
                     Prompt::Missed(..) => {
                         should_stop.store(true, Ordering::Relaxed);
-                        vec![]
+                        None
                     }
-                    _ => vec![],
+                    _ => None,
                 };
-                for target in targets {
+                if let Some(target) = target {
                     taps += 1;
                     let touch = finger(taps, inverse.apply(rotation.page_to_panel_point(target)));
-                    for touch in [Touch::Down(touch), Touch::Move(touch), Touch::Up] {
+                    let tap = [Touch::Down(touch), Touch::Move(touch), Touch::Up];
+                    // Has an echo
+                    for touch in tap.into_iter().chain(tap) {
                         sender.send(touch).unwrap();
                     }
                 }
@@ -737,15 +812,15 @@ mod tests {
 
     #[test]
     fn crosses_also_disappear_after_wrong_taps() {
-        // The first tap of every round, with one and with two wrong rounds
-        for wrong in [
-            vec![1],
-            vec![4],
-            vec![5],
-            vec![9],
-            vec![2, 10],
-            vec![2, 6],
-            vec![2, 6, 14, 19],
+        // Wrong taps, and how often all crosses and single ones are needed again
+        for (wrong, all, single) in [
+            (vec![1], 1, 0),
+            (vec![4], 1, 0),
+            (vec![2, 6], 2, 0),
+            (vec![5], 0, 1),
+            (vec![9], 0, 1),
+            (vec![7, 10], 1, 1),
+            (vec![2, 10], 1, 1),
         ] {
             let (result, prompts, display, _) = calibrate(0, SMALL, &[], |tap, point| {
                 if wrong.contains(&tap) {
@@ -758,19 +833,56 @@ mod tests {
                 }
             });
             assert_close(result.unwrap().unwrap().0, SMALL, 1.0);
-            let again = prompts
-                .iter()
-                .filter(|prompt| **prompt == Prompt::TapAgain)
-                .count();
-            assert_eq!(again, wrong.len(), "{wrong:?}");
+            let count = |wanted: fn(&Prompt) -> bool| {
+                prompts.iter().filter(|prompt| wanted(prompt)).count()
+            };
+            assert_eq!(
+                count(|prompt| *prompt == Prompt::TapAgain),
+                all,
+                "{wrong:?}"
+            );
+            assert_eq!(
+                count(|prompt| *prompt == Prompt::TapOneAgain),
+                single,
+                "{wrong:?}"
+            );
             // One refresh per cross, as the last one goes along with the next picture. Then
-            // the check mark
-            let taps = prompts
-                .iter()
-                .filter(|prompt| matches!(prompt, Prompt::Tap { .. }))
-                .count();
-            assert_eq!(display.partials, [taps as u32 + 1], "{wrong:?}");
+            // the check mark. The last cross is still there if it is needed again
+            let taps = count(|prompt| matches!(prompt, Prompt::Tap { .. }));
+            let stays = u32::from(wrong == [9]);
+            assert_eq!(display.partials, [taps as u32 + 1 - stays], "{wrong:?}");
         }
+    }
+
+    #[test]
+    fn notices_a_tap_beside_a_cross_in_a_corner() {
+        for corner in 5..=8 {
+            // A bit more than 1 cm too high
+            let (result, prompts, ..) = calibrate(0, SMALL, &[], |tap, Point { x, y }| Point {
+                x,
+                y: if tap == corner { y - 0.08 } else { y },
+            });
+            assert_close(result.unwrap().unwrap().0, SMALL, 1.0);
+            let retries = prompts
+                .iter()
+                .filter(|prompt| **prompt == Prompt::TapOneAgain);
+            assert_eq!(retries.count(), 1, "{corner}");
+        }
+    }
+
+    #[test]
+    fn accepts_a_touch_panel_that_is_wrong_in_a_corner() {
+        // Always 1 cm too high there
+        let (result, prompts, ..) = calibrate(0, SMALL, &[], |_, Point { x, y }| Point {
+            x,
+            y: if x > 0.7 && y < 0.3 { y - 0.07 } else { y },
+        });
+        assert_close(result.unwrap().unwrap().0, SMALL, 40.0);
+        let retries = prompts
+            .iter()
+            .filter(|prompt| **prompt == Prompt::TapOneAgain);
+        assert_eq!(retries.count(), 1);
+        assert!(!prompts.contains(&Prompt::TapAgain));
     }
 
     #[test]
@@ -789,7 +901,7 @@ mod tests {
         // Changes the mind about the top
         let chosen = [
             (Side::Top, 1),
-            (Side::Left, 6),
+            (Side::Left, 4),
             (Side::Top, -2),
             (Side::Right, -1),
             (Side::Bottom, 0),
@@ -805,7 +917,7 @@ mod tests {
             let expected = Margins {
                 top: -16,
                 right: -8,
-                left: 48,
+                left: 32,
                 ..Margins::default()
             };
             assert_eq!(result.unwrap().unwrap().1, expected);
@@ -839,8 +951,8 @@ mod tests {
                 .map(|step| step.number)
                 .collect()
         };
-        assert_eq!(numbers(Side::Top), [-2, -1, 0, 1, 2, 3, 4, 5, 6]);
-        assert_eq!(numbers(Side::Bottom), [0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(numbers(Side::Top), [-2, -1, 0, 1, 2, 3, 4]);
+        assert_eq!(numbers(Side::Bottom), [0, 1, 2, 3, 4]);
     }
 
     #[test]

@@ -84,6 +84,19 @@ impl Calibration {
         pairs.iter().map(distance).fold(0.0, f32::max)
     }
 
+    /// The pair that fits the least to all others, and its distance to them in pixels. More
+    /// strict than `error`, as a wrong pair in a corner bends the whole fit towards it.
+    pub fn outlier(pairs: &[(Point, Point)]) -> Option<(usize, f32)> {
+        let distance = |i: usize| {
+            let mut others = pairs.to_vec();
+            let pair = others.remove(i);
+            Some((i, Self::fit(&others)?.error(&[pair])))
+        };
+        (0..pairs.len())
+            .filter_map(distance)
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+    }
+
     /// The part of the display below the touch panel.
     pub fn area(self, rotation: Rotation) -> Result<Area> {
         let corners = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]

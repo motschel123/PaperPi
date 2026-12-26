@@ -161,20 +161,28 @@ fn explain(prompt: Prompt) {
         Prompt::TapAgain => {
             say!("These taps don't fit to the crosses. Again, please:");
         }
+        Prompt::TapOneAgain => {
+            say!("One tap doesn't fit to the others. Again, please:");
+        }
+        Prompt::Precision(pixels) => {
+            say!(
+                "All taps were within {:.0} pixels of their cross.",
+                pixels.ceil()
+            );
+        }
         Prompt::Check(area) => {
             say!("The page will be inside the frame on the display ({area}).");
             say!("The lines at each side show where else the page could end. Tap the number of");
             say!("the outermost line that you can see completely, for every side to change.");
             say!("Tap the check mark in the middle to save, or press Ctrl-C to change nothing.");
         }
-        Prompt::Margin(side, 0) => {
-            say!("{side:?}: at the frame");
-        }
-        Prompt::Margin(side, pixels) if pixels < 0 => {
-            say!("{side:?}: {} pixels larger", -pixels);
-        }
-        Prompt::Margin(side, pixels) => {
-            say!("{side:?}: {pixels} pixels smaller");
+        Prompt::Margin(side, margin, (x, y)) => {
+            let change = match margin {
+                0 => "at the frame".into(),
+                ..0 => format!("{} pixels larger", -margin),
+                _ => format!("{margin} pixels smaller"),
+            };
+            say!("{side:?}: {change} (tapped at {x} from the left, {y} from the top)");
         }
         Prompt::Missed(x, y) => {
             say!("Nothing to tap at {x} from the left and {y} from the top.");

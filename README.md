@@ -173,10 +173,11 @@ paperpi-calibrate
 
 It pauses the dashboard, clears the display and shows numbered crosses. Tap them in the
 order that the terminal asks for: first four at the bottom in the middle, then five
-across the touch panel. Each one disappears after its tap. All of the first four have to be
+across the touch panel. Each one disappears after its tap, and
+comes back if the tap was too far off. All of the first four have to be
 below the touch panel.
 
-At last, a frame shows where the page will be, with lines from -2 to 6 at each
+At last, a frame shows where the page will be, with lines from -2 to 4 at each
 side, 8 pixels apart. To move a side, for example because the border of the touch panel
 hides it, tap the number of the outermost line there that you can see completely. The chosen
 numbers turn black. Tap the check mark in the middle to save, or press Ctrl-C to keep the old
