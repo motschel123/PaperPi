@@ -3,8 +3,7 @@
 Shows a web dashboard on an e-paper panel, with touch input and partial refreshes.
 Everything is one NixOS flake, which can run on its own or as a host in another flake.
 
-**Status:** the system and the driver run on a Raspberry Pi 4. The dashboard is tested
-with a real browser and a simulated panel, but not on the real panel yet.
+**Status:** runs on a Raspberry Pi 4 with the real panel and a touch panel.
 
 ## Hardware
 
@@ -140,7 +139,8 @@ services.paperpi = {
 | `extraCss` | | Added to every page |
 | `devtoolsPort` | `9222` | Port on the Pi to control the browser, see [Log in](#log-in) |
 | `touch.device` | finds one | Input device of the touch panel |
-| `touch.calibration` | `[1 0 0 0 1 0]` | Like `LIBINPUT_CALIBRATION_MATRIX` |
+| `touch.calibration` | last result | See [Calibrate the touch panel](#calibrate-the-touch-panel) |
+| `touch.margins` | last result | Pixels that the page leaves out at the `top`, `right`, `bottom` and `left` |
 | `refresh.fullIntervalSecs` | `180` | Seconds between full refreshes, or more |
 | `refresh.touchPartials` | `5` | Partial refreshes for touches until the next full one, or fewer |
 | `refresh.pagePartials` | `5` | The same for changes of the page itself |
@@ -160,6 +160,31 @@ another way, and wait 180 seconds between full refreshes:
 sudo systemctl stop paperpi
 sudo paperpi clear
 ```
+
+### Calibrate the touch panel
+
+The touch panel can be smaller than the display. The page then only covers the area below
+it, and the rest of the display stays white. Run this once on the Pi, in a terminal:
+
+```bash
+paperpi-calibrate
+```
+
+It pauses the dashboard, clears the display and shows numbered crosses. Tap them in the
+order that the terminal asks for: first four at the bottom in the middle, then five
+across the touch panel. Each one disappears after its tap. All of the first four have to be
+below the touch panel.
+
+At last, a frame shows where the page will be, with numbered lines at each side. If the
+border of the touch panel hides a side, tap the lowest number there whose line you can see
+completely. Tap the cross in the middle to save, or press Ctrl-C to keep the old
+calibration. The dashboard then starts again.
+
+It can take up to three minutes until the first crosses and until the dashboard is back,
+as the panel needs a break between full refreshes.
+
+The result is stored on the Pi. To keep it for a new SD card, add the lines that it prints
+to your NixOS settings.
 
 ### Log in
 

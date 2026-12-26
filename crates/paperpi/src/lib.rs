@@ -2,6 +2,8 @@
 
 pub mod app;
 pub mod browser;
+pub mod calibrate;
+pub mod calibration;
 pub mod display;
 pub mod frame;
 pub mod last_refresh;

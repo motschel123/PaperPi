@@ -4,25 +4,18 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
+use crate::calibration::{Calibration, Margins};
 use crate::orientation::Point;
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 pub struct Settings {
     /// Input device, like `/dev/input/by-id/...-event`. Finds one if not set.
     pub device: Option<PathBuf>,
-    /// The first two rows of a matrix that moves touches to the right place, as in
-    /// `LIBINPUT_CALIBRATION_MATRIX`.
-    pub calibration: [f32; 6],
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            device: None,
-            calibration: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
-        }
-    }
+    /// Uses the result of `paperpi calibrate` if not set.
+    pub calibration: Option<Calibration>,
+    /// Uses the result of `paperpi calibrate` if not set.
+    pub margins: Option<Margins>,
 }
 
 /// What a finger does, with its position on the panel.
@@ -59,7 +52,7 @@ impl Axis {
 /// multi-touch panels too.
 pub struct Decoder {
     axes: [Axis; 2],
-    calibration: [f32; 6],
+    calibration: Calibration,
     position: [i32; 2],
     is_down: bool,
     was_down: bool,
@@ -67,7 +60,7 @@ pub struct Decoder {
 }
 
 impl Decoder {
-    pub fn new(axes: [Axis; 2], calibration: [f32; 6]) -> Self {
+    pub fn new(axes: [Axis; 2], calibration: Calibration) -> Self {
         Self {
             axes,
             calibration,
@@ -102,10 +95,10 @@ impl Decoder {
 
     fn point(&self) -> Point {
         let [x, y] = [0, 1].map(|i| self.axes[i].scale(self.position[i]));
-        let [a, b, c, d, e, f] = self.calibration;
+        let point = self.calibration.apply(Point { x, y });
         Point {
-            x: (a * x + b * y + c).clamp(0.0, 1.0),
-            y: (d * x + e * y + f).clamp(0.0, 1.0),
+            x: point.x.clamp(0.0, 1.0),
+            y: point.y.clamp(0.0, 1.0),
         }
     }
 }
@@ -116,26 +109,28 @@ pub use device::listen;
 #[cfg(target_os = "linux")]
 mod device {
     use std::io;
+    use std::path::{Path, PathBuf};
     use std::sync::mpsc::Sender;
     use std::thread;
     use std::time::Duration;
 
     use evdev::{AbsoluteAxisCode, Device, KeyCode, PropType};
 
-    use super::{Axis, Decoder, Settings, Touch};
+    use super::{ABS_X, ABS_Y, Axis, Decoder, EV_ABS, Touch};
+    use crate::calibration::Calibration;
 
     const RETRY_DELAY: Duration = Duration::from_secs(5);
 
     /// Sends touches in the background. Waits for the device if it isn't there, so that it
     /// can be plugged in later.
-    pub fn listen(settings: Settings, touches: Sender<Touch>) {
+    pub fn listen(path: Option<PathBuf>, calibration: Calibration, touches: Sender<Touch>) {
         thread::spawn(move || {
             let mut last_problem = String::new();
             loop {
-                let problem = match open(&settings).and_then(|device| {
+                let problem = match open(path.as_deref()).and_then(|device| {
                     println!("Touch panel: {}", device.name().unwrap_or("unnamed"));
                     last_problem.clear();
-                    forward(device, &settings, &touches)
+                    forward(device, calibration, &touches)
                 }) {
                     Ok(()) => return,
                     Err(error) => error.to_string(),
@@ -149,8 +144,8 @@ mod device {
         });
     }
 
-    fn open(settings: &Settings) -> io::Result<Device> {
-        if let Some(path) = &settings.device {
+    fn open(path: Option<&Path>) -> io::Result<Device> {
+        if let Some(path) = path {
             return Device::open(path);
         }
         evdev::enumerate()
@@ -171,7 +166,11 @@ mod device {
     }
 
     /// Returns once nobody listens anymore.
-    fn forward(mut device: Device, settings: &Settings, touches: &Sender<Touch>) -> io::Result<()> {
+    fn forward(
+        mut device: Device,
+        calibration: Calibration,
+        touches: &Sender<Touch>,
+    ) -> io::Result<()> {
         let state = device.get_abs_state()?;
         let axes = [AbsoluteAxisCode::ABS_X, AbsoluteAxisCode::ABS_Y].map(|code| {
             let axis = state[usize::from(code.0)];
@@ -180,7 +179,10 @@ mod device {
                 max: axis.maximum,
             }
         });
-        let mut decoder = Decoder::new(axes, settings.calibration);
+        let mut decoder = Decoder::new(axes, calibration);
+        // The kernel only tells about positions that differ from the last ones
+        decoder.decode(EV_ABS, ABS_X, state[usize::from(ABS_X)].value);
+        decoder.decode(EV_ABS, ABS_Y, state[usize::from(ABS_Y)].value);
         loop {
             for event in device.fetch_events()? {
                 let touch = decoder.decode(event.event_type().0, event.code(), event.value());
@@ -205,7 +207,7 @@ mod tests {
     ];
     const SYNC: (u16, u16, i32) = (EV_SYN, SYN_REPORT, 0);
 
-    fn decode(calibration: [f32; 6], events: &[(u16, u16, i32)]) -> Vec<Touch> {
+    fn decode(calibration: Calibration, events: &[(u16, u16, i32)]) -> Vec<Touch> {
         let mut decoder = Decoder::new(AXES, calibration);
         events
             .iter()
@@ -216,7 +218,7 @@ mod tests {
     #[test]
     fn decodes_a_swipe() {
         let touches = decode(
-            Settings::default().calibration,
+            Calibration::default(),
             &[
                 (EV_KEY, BTN_TOUCH, 1),
                 (EV_ABS, ABS_X, 1000),
@@ -242,7 +244,7 @@ mod tests {
     #[test]
     fn ignores_movement_without_a_touch() {
         assert_eq!(
-            decode(Settings::default().calibration, &[(EV_ABS, ABS_X, 5), SYNC]),
+            decode(Calibration::default(), &[(EV_ABS, ABS_X, 5), SYNC]),
             []
         );
     }
@@ -250,7 +252,7 @@ mod tests {
     #[test]
     fn calibrates_a_panel_with_swapped_and_mirrored_axes() {
         let touches = decode(
-            [0.0, 1.0, 0.0, -1.0, 0.0, 1.0],
+            Calibration([0.0, 1.0, 0.0, -1.0, 0.0, 1.0]),
             &[
                 (EV_KEY, BTN_TOUCH, 1),
                 (EV_ABS, ABS_X, 1000),

@@ -54,6 +54,16 @@ impl Rotation {
         }
     }
 
+    /// The opposite of `panel_to_page`.
+    pub fn page_to_panel_point(self, point: Point) -> Point {
+        let opposite = match self {
+            Self::Quarter => Self::ThreeQuarters,
+            Self::ThreeQuarters => Self::Quarter,
+            Self::None | Self::Half => self,
+        };
+        opposite.panel_to_page(point)
+    }
+
     pub fn panel_to_page(self, Point { x, y }: Point) -> Point {
         match self {
             Self::None => Point { x, y },
@@ -97,6 +107,8 @@ mod tests {
                 (on_page.y * height as f32) as u32,
             );
             assert_eq!(pixel, (100, 250), "{degrees} degrees");
+            let back = rotation.page_to_panel_point(on_page);
+            assert!((back.x - touch.x).abs() < 1e-6 && (back.y - touch.y).abs() < 1e-6);
         }
     }
 }

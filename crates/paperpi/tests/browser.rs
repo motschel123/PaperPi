@@ -283,6 +283,50 @@ fn touches_fit_to_a_rotated_and_scaled_page() {
 
 #[test]
 #[ignore = "needs a browser"]
+fn the_page_fits_into_the_area_of_a_small_touch_panel() {
+    let page = "<!doctype html><style>body { margin: 0; background: black }
+        div { position: absolute; right: 0; bottom: 0; width: 100px; height: 100px; background: black }</style>
+        <div onclick=\"this.style.background = 'white'\"></div>";
+    // The area is 720 x 544 pixels, in the middle at the bottom
+    let touch = json!({"touch": {"calibration": [0.75, 0, 0.125, 0, 0.8, 0.2]}});
+    let dashboard = Dashboard::start(page, touch);
+    let picture = dashboard.next().1.to_gray();
+    for (x, y, shade) in picture.enumerate_pixels() {
+        assert_eq!(
+            shade[0] == 0,
+            (120..840).contains(&x) && y >= 136,
+            "{x} {y}"
+        );
+    }
+    dashboard.tap(at(480.0, 60.0)); // above the page
+    dashboard.tap(at(790.0, 630.0));
+    let Region {
+        x,
+        y,
+        width,
+        height,
+    } = dashboard.next_partial();
+    assert_eq!((x, y, width, height), (736, 580, 104, 100));
+    dashboard.stop();
+}
+
+/// The service uses one, so that people can log in through it.
+#[test]
+#[ignore = "needs a browser"]
+fn starts_with_a_fixed_devtools_port() {
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let dashboard = Dashboard::start(DASHBOARD, json!({"devtoolsPort": port}));
+    assert!(matches!(dashboard.next().0, Refresh::Full));
+    std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    dashboard.stop();
+}
+
+#[test]
+#[ignore = "needs a browser"]
 fn a_quiet_page_stays_quiet_also_after_a_screenshot() {
     let page = "<!doctype html><style>
         @keyframes blink { 50% { background: black } }

@@ -6,13 +6,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
+use image::{GrayImage, Luma, imageops};
 use serde::Deserialize;
 
 use crate::browser::{Browser, Event, Options};
+use crate::calibration::{Area, Calibration, Margins};
 use crate::display::{Display, Worker};
 use crate::frame::Frame;
 use crate::last_refresh::LastRefresh;
-use crate::orientation::Rotation;
+use crate::orientation::{Point, Rotation};
 use crate::schedule::{Job, Limits, Schedule};
 use crate::touch::{self, Touch};
 
@@ -58,6 +60,25 @@ pub struct Config {
     pub refresh: Limits,
 }
 
+impl Config {
+    /// From the settings, or else the last `paperpi calibrate`.
+    pub fn calibration(&self) -> Result<Calibration, Box<dyn Error + Send + Sync>> {
+        Ok(match self.touch.calibration {
+            Some(calibration) => calibration,
+            None => Calibration::load(&self.state_dir)?.unwrap_or_default(),
+        })
+    }
+
+    /// The part of the display that shows the page: where it can be seen and touched.
+    fn area(&self) -> Result<Area, Box<dyn Error + Send + Sync>> {
+        let margins = match self.touch.margins {
+            Some(margins) => margins,
+            None => Margins::load(&self.state_dir)?.unwrap_or_default(),
+        };
+        self.calibration()?.area(self.rotation)?.without(margins)
+    }
+}
+
 fn default_scale() -> f32 {
     1.0
 }
@@ -73,16 +94,24 @@ pub fn run(
         return Err(format!("scale is 0.25 to 8, not {}", config.scale).into());
     }
     std::fs::create_dir_all(&config.state_dir)?;
+    let area = config.area()?;
+    println!("Page area: {area}");
+    let mut finger = Finger::new(config.rotation, area);
     let last_refresh = LastRefresh::new(&config.state_dir);
     let start = Instant::now();
-    let mut schedule = Schedule::new(config.refresh.clone(), last_refresh.elapsed()?);
+    let since_refresh = last_refresh.elapsed()?;
+    let interval = Duration::from_secs(config.refresh.full_interval_secs);
+    if let Some(wait) = since_refresh.and_then(|elapsed| interval.checked_sub(elapsed)) {
+        println!("The panel needs a break of {} more seconds", wait.as_secs());
+    }
+    let mut schedule = Schedule::new(config.refresh.clone(), since_refresh);
     let worker = Worker::new(display);
     let mut browser = Browser::start(&Options {
         executable: &config.browser,
         url: &config.url,
         profile_dir: config.state_dir.join("browser"),
         cache_dir: config.cache_dir.as_deref(),
-        pixels: config.rotation.page_size(),
+        pixels: (area.width, area.height),
         scale: config.scale,
         extra_css: &config.extra_css,
         devtools_port: config.devtools_port,
@@ -95,17 +124,18 @@ pub fn run(
             let now = start.elapsed();
             match event {
                 Event::Painted => watch.painted(now),
-                Event::Loaded => watch.loaded(now),
+                Event::Loaded => {
+                    println!("The page is loaded");
+                    watch.loaded(now);
+                }
                 Event::Unreachable => reload_at = Some(now + RELOAD_DELAY),
             }
         }
         for touch in touches.try_iter() {
-            schedule.touched(start.elapsed());
-            browser.touch(match touch {
-                Touch::Down(point) => Touch::Down(config.rotation.panel_to_page(point)),
-                Touch::Move(point) => Touch::Move(config.rotation.panel_to_page(point)),
-                Touch::Up => Touch::Up,
-            })?;
+            if let Some(touch) = finger.on_page(touch) {
+                schedule.touched(start.elapsed());
+                browser.touch(touch)?;
+            }
         }
         if reload_at.is_some_and(|at| start.elapsed() >= at) {
             reload_at = None;
@@ -115,7 +145,7 @@ pub fn run(
         if watch.is_due(start.elapsed()) {
             // Before the screenshot, so that a change during it counts for the next one
             watch.checked(start.elapsed());
-            let panel = config.rotation.page_to_panel(browser.screenshot()?);
+            let panel = compose(&browser.screenshot()?, area, config.rotation);
             schedule.page_shows(start.elapsed(), Frame::from_gray(&panel)?);
         }
 
@@ -126,14 +156,78 @@ pub fn run(
             schedule.done(start.elapsed(), &job);
         }
         if let Some(job) = schedule.next_job(start.elapsed()) {
-            if matches!(job, Job::Full(_)) {
-                // Also before it, in case the program doesn't see the end
-                last_refresh.is_now()?;
+            match &job {
+                Job::Full(_) => {
+                    println!("Full refresh");
+                    // Also before it, in case the program doesn't see the end
+                    last_refresh.is_now()?;
+                }
+                Job::Partial { region, .. } => {
+                    println!(
+                        "Partial refresh of {} x {} pixels",
+                        region.width, region.height
+                    );
+                }
+                Job::Sleep => {}
             }
             worker.start(job)?;
         }
     }
     Ok(())
+}
+
+/// Puts the page into its area. The rest of the display stays white.
+fn compose(page: &GrayImage, area: Area, rotation: Rotation) -> GrayImage {
+    let (width, height) = rotation.page_size();
+    let mut picture = GrayImage::from_pixel(width, height, Luma([255]));
+    imageops::replace(&mut picture, page, area.x.into(), area.y.into());
+    rotation.page_to_panel(picture)
+}
+
+/// Turns touches on the display into touches on the page.
+struct Finger {
+    rotation: Rotation,
+    area: Area,
+    is_on_page: bool,
+}
+
+impl Finger {
+    /// Touches this far outside still count, as a share of the size of the page.
+    const TOLERANCE: f32 = 0.02;
+
+    fn new(rotation: Rotation, area: Area) -> Self {
+        Self {
+            rotation,
+            area,
+            is_on_page: false,
+        }
+    }
+
+    /// `None` for a touch that started outside of the page.
+    fn on_page(&mut self, touch: Touch) -> Option<Touch> {
+        let position = |point| {
+            let (width, height) = self.rotation.page_size();
+            let Point { x, y } = self.rotation.panel_to_page(point);
+            Point {
+                x: (x * width as f32 - self.area.x as f32) / self.area.width as f32,
+                y: (y * height as f32 - self.area.y as f32) / self.area.height as f32,
+            }
+        };
+        let clamp = |Point { x, y }| Point {
+            x: x.clamp(0.0, 1.0),
+            y: y.clamp(0.0, 1.0),
+        };
+        match touch {
+            Touch::Down(point) => {
+                let on_page = position(point);
+                let page = -Self::TOLERANCE..=1.0 + Self::TOLERANCE;
+                self.is_on_page = page.contains(&on_page.x) && page.contains(&on_page.y);
+                self.is_on_page.then(|| Touch::Down(clamp(on_page)))
+            }
+            Touch::Move(point) => self.is_on_page.then(|| Touch::Move(clamp(position(point)))),
+            Touch::Up => std::mem::take(&mut self.is_on_page).then_some(Touch::Up),
+        }
+    }
 }
 
 /// Decides when to take a screenshot.
@@ -199,6 +293,49 @@ mod tests {
         assert!(watch.is_due(ms(3_000)));
         watch.checked(ms(3_000));
         watch
+    }
+
+    const AREA: Area = Area {
+        x: 120,
+        y: 136,
+        width: 720,
+        height: 544,
+    };
+
+    #[test]
+    fn the_page_only_covers_its_area() {
+        let page = GrayImage::from_pixel(720, 544, Luma([0]));
+        let picture = compose(&page, AREA, Rotation::None);
+        assert_eq!(picture.dimensions(), (960, 680));
+        for (x, y, shade) in picture.enumerate_pixels() {
+            let is_inside = (120..840).contains(&x) && y >= 136;
+            assert_eq!(shade[0] == 0, is_inside, "{x} {y}");
+        }
+    }
+
+    #[test]
+    fn touches_outside_of_the_page_are_ignored() {
+        let at = |x: f32, y: f32| Point {
+            x: x / 960.0,
+            y: y / 680.0,
+        };
+        let mut finger = Finger::new(Rotation::None, AREA);
+        let Some(Touch::Down(point)) = finger.on_page(Touch::Down(at(480.0, 408.0))) else {
+            panic!("not on the page");
+        };
+        assert!((point.x - 0.5).abs() < 1e-5 && (point.y - 0.5).abs() < 1e-5);
+        // A swipe can leave the page
+        let end = finger.on_page(Touch::Move(at(480.0, 50.0)));
+        assert!(matches!(end, Some(Touch::Move(Point { y: 0.0, .. }))));
+        assert_eq!(finger.on_page(Touch::Up), Some(Touch::Up));
+
+        for touch in [
+            Touch::Down(at(480.0, 50.0)),
+            Touch::Move(at(480.0, 408.0)),
+            Touch::Up,
+        ] {
+            assert_eq!(finger.on_page(touch), None);
+        }
     }
 
     #[test]

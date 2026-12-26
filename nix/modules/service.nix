@@ -11,6 +11,22 @@
 
   paperpi = lib.getExe cfg.package;
   configFile = json.generate "paperpi.json" cfg.settings;
+
+  calibrate = pkgs.writeShellScriptBin "paperpi-calibrate" ''
+    set -eu
+    if [ "$(id -u)" != 0 ]; then
+      exec sudo "$0"
+    fi
+    systemctl=${config.systemd.package}/bin/systemctl
+    if [ "$($systemctl is-active paperpi)" != inactive ]; then
+      trap 'echo "Starting PaperPi again, the page follows within a few minutes"; $systemctl start --no-block paperpi' EXIT
+      echo "Pausing PaperPi"
+      $systemctl stop paperpi
+    fi
+    # The program ends by itself after Ctrl-C, once the panel is off
+    trap : INT
+    ${pkgs.util-linux}/bin/runuser -u paperpi -- ${paperpi} calibrate ${configFile}
+  '';
 in {
   options.services.paperpi = {
     enable = lib.mkEnableOption "the dashboard on the e-paper panel";
@@ -48,10 +64,27 @@ in {
         example = "/dev/input/by-id/usb-touch-event-if00";
         description = "Input device of the touch panel. Finds one if not set.";
       };
-      calibration =
-        setting (types.addCheck (types.listOf types.number) (matrix: builtins.length matrix == 6))
-        [1 0 0 0 1 0]
-        "The first two rows of a matrix that moves touches to the right place, like `LIBINPUT_CALIBRATION_MATRIX`.";
+      calibration = mkOption {
+        type = types.nullOr (types.addCheck (types.listOf types.number) (matrix: builtins.length matrix == 6));
+        default = null;
+        example = [0.75 0 0.125 0 0.8 0.2];
+        description = ''
+          The first two rows of a matrix that moves touches to the right place, like
+          `LIBINPUT_CALIBRATION_MATRIX`. The page only covers the area of the touch panel.
+          Uses the result of `paperpi-calibrate` if not set.
+        '';
+      };
+      margins = mkOption {
+        type = types.nullOr (types.submodule {
+          options = lib.genAttrs ["top" "right" "bottom" "left"] (side: setting types.ints.unsigned 0 "Pixels at the ${side}.");
+        });
+        default = null;
+        example = {top = 10;};
+        description = ''
+          Sides of the touch panel that the page leaves out, as its border hides them. Uses
+          the result of `paperpi-calibrate` if not set.
+        '';
+      };
     };
 
     # The limits protect the panel. The program refuses others, too.
@@ -83,6 +116,7 @@ in {
     };
     users.groups.paperpi = {};
     hardware.epaper.users = ["paperpi"];
+    environment.systemPackages = [calibrate];
 
     # Without a desktop, NixOS has no fonts
     fonts.packages = with pkgs; [dejavu_fonts liberation_ttf noto-fonts-monochrome-emoji];
