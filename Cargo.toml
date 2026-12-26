@@ -1,0 +1,4 @@
+[workspace]
+members = ["crates/paperpi"]
+exclude = ["rusty_waveshare_drivers"]
+resolver = "3"

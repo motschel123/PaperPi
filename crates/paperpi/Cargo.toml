@@ -1,0 +1,12 @@
+[package]
+name = "paperpi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Shows a web dashboard on an e-paper panel"
+license = "GPL-3.0-or-later"
+publish = false
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+epaper = { path = "../../rusty_waveshare_drivers/epaper" }
