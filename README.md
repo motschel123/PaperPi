@@ -31,27 +31,6 @@ Everything is one NixOS flake, which can run on its own or as a host in another 
 - Refresh it every 24 hours, and turn it white before storing it.
 - Don't bend the ribbon cable towards the front or repeatedly, and keep the panel out of direct sunlight.
 
-## Layout
-
-| Path | Contents |
-|---|---|
-| `flake.nix` | Inputs and outputs |
-| `nix/modules/hardware.nix` | Raspberry Pi 4, SD card, memory. The driver's module enables SPI |
-| `nix/hosts/` | Example host, for running without another flake |
-| `nix/modules/service.nix` | `services.paperpi`, which starts the dashboard |
-| `nix/checks/` | Checks of the evaluated system, and a test in a virtual machine |
-| `crates/paperpi/` | The program, in Rust |
-| `rusty_waveshare_drivers/` | Panel driver, as a submodule |
-
-## Get the source
-
-```bash
-git submodule update --init
-```
-
-Don't add `--recursive`. The driver has a submodule of 1.9 GB, which is only needed for
-its own tests.
-
 ## Install
 
 Building needs a machine that can build for `aarch64-linux`, natively or through
@@ -219,47 +198,7 @@ Pi remembers it for as long as the website allows.
 
 ## Development
 
-To try a page without a panel, write what it would show to PNG files:
-
-```bash
-cargo run -p paperpi -- run config.json --png pictures
-```
-
-`config.json` has the same settings as the service, and these:
-
-```json
-{
-  "url": "https://dashboard.example.com",
-  "browser": "/path/to/chromium",
-  "stateDir": "state"
-}
-```
-
-All checks, including tests with Chromium or Chrome if there is one:
-
-
-```bash
-bin/check.sh
-```
-
-On an `x86_64-linux` computer with KVM, this runs the whole service in a virtual machine:
-
-```bash
-nix build .#checks.x86_64-linux.service
-```
-
-The driver is pinned twice, as a submodule for Cargo and as a flake input for Nix. This
-moves both to the newest pushed revision, and `bin/check.sh` fails if they differ:
-
-```bash
-bin/update-driver.sh
-```
-
-To build with unpushed changes to the driver, add this to any `nix` command:
-
-```bash
---override-input rusty-waveshare-drivers git+file:///path/to/rusty_waveshare_drivers
-```
+See [development/Development.md](development/Development.md).
 
 ## License
 

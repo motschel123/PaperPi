@@ -21,7 +21,7 @@ check_nix_style() {
   alejandra --quiet --check "${nix_files[@]}" &&
     statix check . &&
     deadnix --fail "${nix_files[@]}" &&
-    shellcheck bin/*.sh
+    shellcheck --external-sources bin/*.sh development/*.sh
 }
 
 check_rust() {
