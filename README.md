@@ -151,9 +151,9 @@ another way:
 sudo systemctl stop paperpi
 ```
 
-This also turns the display white, twice to remove all traces of the page. So do a restart
-and a shutdown. After a stop, the next start shows the page without a break. Don't restart it
-over and over, as every time refreshes the panel. If the program fails, the picture stays.
+This also turns the display white. So do a restart and a shutdown. After a stop, the next
+start shows the page without a break. Don't restart it over and over, as every time refreshes
+the panel. If the program fails, the picture stays.
 
 ### Calibrate the touch panel
 

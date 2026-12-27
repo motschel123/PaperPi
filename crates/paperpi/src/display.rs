@@ -229,8 +229,6 @@ mod panel {
             self.is_ready_for_partial = false;
             let epd = &mut self.hat()?.epd;
             epd.init()?;
-            // Once leaves traces of the old picture
-            epd.clear()?;
             epd.clear()?;
             Ok(())
         }
