@@ -1,7 +1,7 @@
 //! Finds out where the touch panel sits, by asking for taps on crosses.
 
 use std::error::Error;
-use std::ops::{Range, RangeInclusive};
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use image::{GrayImage, Luma};
 
 use crate::app::Config;
-use crate::calibration::{Area, Calibration, Margins};
+use crate::calibration::{Area, Calibration, MIN_AREA_SIZE, Margins};
 use crate::display::Display;
 use crate::frame::Frame;
 use crate::last_refresh::LastRefresh;
@@ -64,14 +64,17 @@ pub enum Prompt {
     TapOneAgain,
     /// The largest distance in pixels between a tap and its cross.
     Precision(f32),
-    /// The frame shows the result. A tap on the check mark in its middle accepts it, and a tap
-    /// on a number moves a side of the page.
-    Check(Area),
-    /// The page leaves out this many pixels at a side, or reaches further if negative.
-    /// Also tells which pixel was tapped.
-    Margin(Side, i32, (i32, i32)),
-    /// The tap was neither on the check mark nor on a number, but at this pixel of the
-    /// display.
+    /// The frame shows where the page will be. A tap on an arrow moves one of its borders, and
+    /// a tap on the check mark accepts it.
+    Page(Area),
+    /// The same for the strip above the touch panel. The arrows are still on the `page`.
+    Strip {
+        strip: Area,
+        page: Area,
+    },
+    /// The page or the strip, after a tap on an arrow for this border.
+    Border(Side, Area),
+    /// The tap was on nothing that reacts, but at this pixel of the display.
     Missed(i32, i32),
     Accepted,
 }
@@ -84,6 +87,14 @@ pub enum Side {
     Left,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Findings {
+    pub calibration: Calibration,
+    pub margins: Margins,
+    /// The visible part of the display above the touch panel, if there is space for one.
+    pub strip: Option<Area>,
+}
+
 /// Stores the calibration and returns it, or `None` if it was stopped. Leaves the display
 /// without power.
 pub fn run(
@@ -92,7 +103,7 @@ pub fn run(
     touches: &Receiver<Touch>,
     should_stop: &AtomicBool,
     prompt: &mut dyn FnMut(Prompt),
-) -> Result<Option<(Calibration, Margins)>> {
+) -> Result<Option<Findings>> {
     std::fs::create_dir_all(&config.state_dir)?;
     // The dashboard comes back without a break, however this ends
     LastRefresh::new(&config.state_dir).forget()?;
@@ -111,9 +122,10 @@ pub fn run(
     let result = session.calibrate();
     session.display.sleep()?;
     let result = result?;
-    if let Some((calibration, margins)) = result {
-        calibration.store(&config.state_dir)?;
-        margins.store(&config.state_dir)?;
+    if let Some(findings) = result {
+        findings.calibration.store(&config.state_dir)?;
+        findings.margins.store(&config.state_dir)?;
+        Area::store_strip(findings.strip, &config.state_dir)?;
     }
     Ok(result)
 }
@@ -140,7 +152,7 @@ impl<D: Display> Session<'_, D> {
         self.should_stop.load(Ordering::Relaxed)
     }
 
-    fn calibrate(&mut self) -> Result<Option<(Calibration, Margins)>> {
+    fn calibrate(&mut self) -> Result<Option<Findings>> {
         let Some((first_pairs, _, area)) = self.measure(&FIRST_TARGETS, &[])? else {
             return Ok(None);
         };
@@ -153,8 +165,36 @@ impl<D: Display> Session<'_, D> {
             return Ok(None);
         };
         (self.prompt)(Prompt::Precision(calibration.error(&pairs)));
-        let margins = self.check(calibration, area)?;
-        Ok(margins.map(|margins| (calibration, margins)))
+        let display = Area {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        self.show(&borders_picture(self.rotation, area, area, None))?;
+        (self.prompt)(Prompt::Page(area));
+        let Some(page) = self.move_borders(calibration, area, area, display, MIN_AREA_SIZE)? else {
+            return Ok(None);
+        };
+
+        let above = Area {
+            height: page.y,
+            ..display
+        };
+        let mut strip = None;
+        if above.height >= MIN_STRIP_SIZE {
+            self.show(&borders_picture(self.rotation, page, above, None))?;
+            (self.prompt)(Prompt::Strip { strip: above, page });
+            strip = self.move_borders(calibration, page, above, above, MIN_STRIP_SIZE)?;
+            if strip.is_none() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(Findings {
+            calibration,
+            margins: Margins::between(area, page),
+            strip,
+        }))
     }
 
     /// Shows something new to look at. A good moment for a full refresh, which takes longer.
@@ -222,34 +262,57 @@ impl<D: Display> Session<'_, D> {
         Ok(())
     }
 
-    /// Waits until someone accepts the frame, and returns the chosen margins.
-    fn check(&mut self, calibration: Calibration, area: Area) -> Result<Option<Margins>> {
-        let mut margins = Margins::default();
-        self.show(&frame_picture(self.rotation, area, margins, false))?;
-        (self.prompt)(Prompt::Check(area));
+    /// Waits until someone accepts the `frame` that is shown, and returns it with the borders
+    /// moved. It stays inside of `space` and at least `min` pixels large.
+    fn move_borders(
+        &mut self,
+        calibration: Calibration,
+        controls: Area,
+        mut frame: Area,
+        space: Area,
+        min: u32,
+    ) -> Result<Option<Area>> {
+        let rotation = self.rotation;
+        let picture = |frame, pressed| borders_picture(rotation, controls, frame, pressed);
         loop {
-            let Some(touch) = self.tap()? else {
+            let Some(touch) = self.press()? else {
                 return Ok(None);
             };
-            let (width, height) = self.rotation.page_size();
-            let Point { x, y } = self.rotation.panel_to_page(calibration.apply(touch));
-            let (x, y) = ((x * width as f32) as i32, (y * height as f32) as i32);
-            let (middle_x, middle_y) = middle(area);
-            if (x - middle_x).abs().max((y - middle_y).abs()) <= BUTTON_SIZE / 2 {
-                (self.prompt)(Prompt::Accepted);
-                self.update(&frame_picture(self.rotation, area, margins, true))?;
-                return Ok(Some(margins));
+            let (x, y) = self.pixel(calibration, touch);
+            let pressed = buttons(controls)
+                .into_iter()
+                .find(|button| button.is_hit(x, y))
+                .map(|button| button.action);
+            // Turns black right away. Not if the next one is a full refresh, which would only
+            // delay the change. Nobody can miss that one anyway
+            if pressed.is_some() && self.partials < 2 * self.max_partials {
+                self.update(&picture(frame, pressed))?;
             }
-            let Some(step) = tapped_step(self.rotation, area, x, y) else {
-                self.ignore_early_touches();
-                (self.prompt)(Prompt::Missed(x, y));
-                continue;
-            };
-            *side_of(&mut margins, step.side) = step.margin;
-            self.update(&frame_picture(self.rotation, area, margins, false))?;
-            self.ignore_early_touches();
-            (self.prompt)(Prompt::Margin(step.side, step.margin, (x, y)));
+            self.release()?;
+            match pressed {
+                Some(Action::Accept) => {
+                    (self.prompt)(Prompt::Accepted);
+                    return Ok(Some(frame));
+                }
+                Some(Action::Move(side, change)) => {
+                    frame = move_border(frame, space, min, side, change);
+                    self.update(&picture(frame, None))?;
+                    self.ignore_early_touches();
+                    (self.prompt)(Prompt::Border(side, frame));
+                }
+                None => {
+                    self.ignore_early_touches();
+                    (self.prompt)(Prompt::Missed(x, y));
+                }
+            }
         }
+    }
+
+    /// Where a touch is on the upright picture.
+    fn pixel(&self, calibration: Calibration, touch: Point) -> (i32, i32) {
+        let (width, height) = self.rotation.page_size();
+        let Point { x, y } = self.rotation.panel_to_page(calibration.apply(touch));
+        ((x * width as f32) as i32, (y * height as f32) as i32)
     }
 
     /// Asks for a tap on each target, until they fit together and to the `known` ones. Targets
@@ -329,11 +392,11 @@ impl<D: Display> Session<'_, D> {
     fn tap(&mut self) -> Result<Option<Point>> {
         let mut points: Vec<Point> = vec![];
         let start = Instant::now();
-        while !self.is_stopped() {
-            match self.touches.recv_timeout(TICK) {
-                Ok(Touch::Down(point)) => points = vec![point],
-                Ok(Touch::Move(point)) if !points.is_empty() => points.push(point),
-                Ok(Touch::Up) if !points.is_empty() => {
+        loop {
+            match self.next_touch(start)? {
+                Some(Touch::Down(point)) => points = vec![point],
+                Some(Touch::Move(point)) if !points.is_empty() => points.push(point),
+                Some(Touch::Up) if !points.is_empty() => {
                     let average = |of: fn(&Point) -> f32| {
                         points.iter().map(of).sum::<f32>() / points.len() as f32
                     };
@@ -343,7 +406,38 @@ impl<D: Display> Session<'_, D> {
                         y: average(|point| point.y),
                     }));
                 }
-                Ok(_) => {} // the end of a touch from before
+                Some(_) => {} // the end of a touch from before
+                None => return Ok(None),
+            }
+        }
+    }
+
+    /// Where the next touch starts, or `None` if stopped. `release` has to follow.
+    fn press(&mut self) -> Result<Option<Point>> {
+        let start = Instant::now();
+        loop {
+            match self.next_touch(start)? {
+                Some(Touch::Down(point)) => return Ok(Some(point)),
+                Some(_) => {}
+                None => return Ok(None),
+            }
+        }
+    }
+
+    /// Waits for the end of a touch.
+    fn release(&mut self) -> Result<()> {
+        let start = Instant::now();
+        while !matches!(self.next_touch(start)?, Some(Touch::Up) | None) {}
+        self.last_tap = Some(Instant::now());
+        Ok(())
+    }
+
+    /// `None` if stopped. Cuts the power of the display if nothing happens for long after
+    /// `start`.
+    fn next_touch(&mut self, start: Instant) -> Result<Option<Touch>> {
+        while !self.is_stopped() {
+            match self.touches.recv_timeout(TICK) {
+                Ok(touch) => return Ok(Some(touch)),
                 Err(RecvTimeoutError::Timeout) => {
                     if start.elapsed() >= SLEEP_AFTER {
                         self.sleep()?;
@@ -353,15 +447,6 @@ impl<D: Display> Session<'_, D> {
             }
         }
         Ok(None)
-    }
-}
-
-fn side_of(margins: &mut Margins, side: Side) -> &mut i32 {
-    match side {
-        Side::Top => &mut margins.top,
-        Side::Right => &mut margins.right,
-        Side::Bottom => &mut margins.bottom,
-        Side::Left => &mut margins.left,
     }
 }
 
@@ -394,14 +479,13 @@ fn draw_cross(picture: &mut GrayImage, target: Point) -> (i32, i32) {
 }
 
 /// 3 x 5 pixels each, one number per row.
-const DIGITS: [[u8; 5]; 7] = [
+const DIGITS: [[u8; 5]; 6] = [
     [0b111, 0b101, 0b101, 0b101, 0b111],
     [0b010, 0b110, 0b010, 0b010, 0b111],
     [0b111, 0b001, 0b111, 0b100, 0b111],
     [0b111, 0b001, 0b111, 0b001, 0b111],
     [0b101, 0b101, 0b111, 0b001, 0b001],
     [0b111, 0b100, 0b111, 0b001, 0b111],
-    [0b111, 0b100, 0b111, 0b101, 0b111],
 ];
 const DIGIT_SCALE: i32 = 5;
 
@@ -428,102 +512,6 @@ fn targets_picture(rotation: Rotation, targets: &[Point], shown: Range<usize>) -
 
 const LINE: i32 = 3;
 
-/// A line near a side of the frame, with a number to tap. It is where the page would end.
-struct Step {
-    side: Side,
-    number: i32,
-    /// Distance from the side, negative outside of the frame
-    margin: i32,
-    /// Middle of the number, in pixels
-    target: (i32, i32),
-    /// Left, top, width and height
-    line: [i32; 4],
-    /// Reacts to taps, from the edge of the display to well behind the number. Left, top,
-    /// right and bottom
-    zone: [i32; 4],
-}
-
-impl Step {
-    fn is_hit(&self, x: i32, y: i32) -> bool {
-        let [left, top, right, bottom] = self.zone;
-        (left..right).contains(&x) && (top..bottom).contains(&y)
-    }
-}
-
-/// From -2 to 4 for every side, like a staircase that crosses it. Leaves out those that
-/// aren't on the display.
-fn steps(rotation: Rotation, area: Area) -> impl Iterator<Item = Step> {
-    const RISE: i32 = 8;
-    const NUMBERS: RangeInclusive<i32> = -2..=4;
-    const MIDDLE_NUMBER: i32 = 1;
-    const NUMBER_DISTANCE: i32 = 65;
-    const ZONE_DEPTH: i32 = 120;
-
-    let (middle_x, middle_y) = middle(area);
-    let [left, top, width, height] =
-        [area.x, area.y, area.width, area.height].map(|size| size as i32);
-    let (right, bottom) = (left + width, top + height);
-    let (page_width, page_height) = rotation.page_size();
-    let (page_width, page_height) = (page_width as i32, page_height as i32);
-    let distance = (width.min(height) / 8).min(75);
-    let length = distance - 10;
-
-    [Side::Top, Side::Right, Side::Bottom, Side::Left]
-        .into_iter()
-        .flat_map(move |side| {
-            let space = match side {
-                Side::Top => top,
-                Side::Right => page_width - right,
-                Side::Bottom => page_height - bottom,
-                Side::Left => left,
-            };
-            let numbers = NUMBERS.filter(move |number| -number * RISE <= space);
-            numbers.map(move |number| {
-                let margin = number * RISE;
-                let along = distance * (number - MIDDLE_NUMBER);
-                let (x, y) = (middle_x + along, middle_y + along);
-                let half = distance / 2;
-                let (target, line, zone) = match side {
-                    Side::Top => (
-                        (x, top + NUMBER_DISTANCE),
-                        [x - length / 2, top + margin, length, LINE],
-                        [x - half, 0, x + half, top + ZONE_DEPTH],
-                    ),
-                    Side::Bottom => (
-                        (x, bottom - NUMBER_DISTANCE),
-                        [x - length / 2, bottom - margin - LINE, length, LINE],
-                        [x - half, bottom - ZONE_DEPTH, x + half, page_height],
-                    ),
-                    Side::Left => (
-                        (left + NUMBER_DISTANCE, y),
-                        [left + margin, y - length / 2, LINE, length],
-                        [0, y - half, left + ZONE_DEPTH, y + half],
-                    ),
-                    Side::Right => (
-                        (right - NUMBER_DISTANCE, y),
-                        [right - margin - LINE, y - length / 2, LINE, length],
-                        [right - ZONE_DEPTH, y - half, page_width, y + half],
-                    ),
-                };
-                Step {
-                    side,
-                    number,
-                    margin,
-                    target,
-                    line,
-                    zone,
-                }
-            })
-        })
-}
-
-/// The closest one, if any.
-fn tapped_step(rotation: Rotation, area: Area, x: i32, y: i32) -> Option<Step> {
-    steps(rotation, area)
-        .filter(|step| step.is_hit(x, y))
-        .min_by_key(|step| (step.target.0 - x).pow(2) + (step.target.1 - y).pow(2))
-}
-
 /// In pixels
 fn middle(area: Area) -> (i32, i32) {
     let x = area.x + area.width / 2;
@@ -534,55 +522,173 @@ fn middle(area: Area) -> (i32, i32) {
 /// Of the check mark
 const BUTTON_SIZE: i32 = 64;
 
-/// The chosen numbers are white on black, and the check mark as well once it is accepted.
-fn frame_picture(
+fn draw_check_mark(picture: &mut GrayImage, (x, y): (i32, i32), is_accepted: bool) {
+    let (left, top) = (x - BUTTON_SIZE / 2, y - BUTTON_SIZE / 2);
+    draw_frame(picture, left, top, BUTTON_SIZE, BUTTON_SIZE);
+    // A short stroke down, and a long one up
+    for i in 0..12 {
+        fill(picture, x - 20 + i, y + i, 7, 7);
+    }
+    for i in 0..24 {
+        fill(picture, x - 9 + i, y + 11 - i, 7, 7);
+    }
+    if is_accepted {
+        invert(picture, left, top, BUTTON_SIZE, BUTTON_SIZE);
+    }
+}
+
+/// A smaller strip can't show anything.
+const MIN_STRIP_SIZE: u32 = 24;
+/// Pixels per tap on an arrow, about 1 mm.
+const STEP: i32 = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Action {
+    Accept,
+    /// Moves a border by this many pixels, to the right or down if positive.
+    Move(Side, i32),
+}
+
+struct Button {
+    action: Action,
+    /// Its middle, in pixels
+    target: (i32, i32),
+    /// Reacts to taps up to this far from the middle, a bit outside of the button too
+    reach: i32,
+}
+
+impl Button {
+    fn is_hit(&self, x: i32, y: i32) -> bool {
+        (x - self.target.0).abs().max((y - self.target.1).abs()) <= self.reach
+    }
+}
+
+/// Where the arrows for a border are. They are arranged like the borders.
+fn controls_of(controls: Area, side: Side) -> (i32, i32) {
+    let (x, y) = middle(controls);
+    // Leaves space outside, as the frame moves inwards
+    let across = controls.width as i32 * 3 / 10;
+    let down = controls.height as i32 * 27 / 100;
+    match side {
+        Side::Top => (x, y - down),
+        Side::Right => (x + across, y),
+        Side::Bottom => (x, y + down),
+        Side::Left => (x - across, y),
+    }
+}
+
+/// From the middle of the controls to their arrows. Smaller on a small touch panel.
+fn controls_distance(controls: Area) -> i32 {
+    (controls.width as i32 / 9)
+        .min(controls.height as i32 / 10)
+        .min(BUTTON_SIZE + 8)
+}
+
+const SIDES: [Side; 4] = [Side::Top, Side::Right, Side::Bottom, Side::Left];
+
+/// They don't move with the borders, so that several taps on one arrow are easy.
+fn buttons(controls: Area) -> Vec<Button> {
+    let distance = controls_distance(controls);
+    let reach = distance * 7 / 10;
+    let mut buttons = vec![Button {
+        action: Action::Accept,
+        target: middle(controls),
+        reach,
+    }];
+    for side in SIDES {
+        let (x, y) = controls_of(controls, side);
+        for direction in [-1, 1] {
+            let away = direction * distance;
+            buttons.push(Button {
+                action: Action::Move(side, direction * STEP),
+                target: match side {
+                    Side::Top | Side::Bottom => (x, y + away),
+                    Side::Left | Side::Right => (x + away, y),
+                },
+                reach,
+            });
+        }
+    }
+    buttons
+}
+
+/// Stays inside of `space`, which starts at the top left, and at least `min` pixels large.
+fn move_border(area: Area, space: Area, min: u32, side: Side, change: i32) -> Area {
+    let (mut left, mut top) = (area.x as i32, area.y as i32);
+    let (mut right, mut bottom) = (left + area.width as i32, top + area.height as i32);
+    let min = min as i32;
+    match side {
+        Side::Top => top = (top + change).clamp(0, bottom - min),
+        Side::Right => right = (right + change).clamp(left + min, space.width as i32),
+        Side::Bottom => bottom = (bottom + change).clamp(top + min, space.height as i32),
+        Side::Left => left = (left + change).clamp(0, right - min),
+    }
+    Area {
+        x: left as u32,
+        y: top as u32,
+        width: (right - left) as u32,
+        height: (bottom - top) as u32,
+    }
+}
+
+/// Points into the direction that the border moves to.
+fn draw_arrow(picture: &mut GrayImage, (x, y): (i32, i32), size: i32, side: Side, change: i32) {
+    let direction = change.signum();
+    let (length, head) = (size * 3 / 5, size * 3 / 10);
+    // From the tip to the other end
+    for i in 0..length {
+        let half = if i < head { i } else { 3 };
+        let along = direction * (length / 2 - i);
+        match side {
+            Side::Top | Side::Bottom => fill(picture, x - half, y + along, 2 * half + 1, 1),
+            Side::Left | Side::Right => fill(picture, x + along, y - half, 1, 2 * half + 1),
+        }
+    }
+}
+
+/// The frame, and two arrows for each of its borders around the check mark. The pressed
+/// button is black.
+fn borders_picture(
     rotation: Rotation,
-    area: Area,
-    mut margins: Margins,
-    is_accepted: bool,
+    controls: Area,
+    frame: Area,
+    pressed: Option<Action>,
 ) -> GrayImage {
     let (page_width, page_height) = rotation.page_size();
     let mut picture = GrayImage::from_pixel(page_width, page_height, WHITE);
-    let [x, y, width, height] = [area.x, area.y, area.width, area.height].map(|size| size as i32);
+    let [x, y, width, height] =
+        [frame.x, frame.y, frame.width, frame.height].map(|size| size as i32);
     draw_frame(&mut picture, x, y, width, height);
-    for step in steps(rotation, area) {
-        let [x, y, width, height] = step.line;
-        fill(&mut picture, x, y, width, height);
-        let (x, y) = step.target;
-        let (left, top) = (x - 3 * DIGIT_SCALE / 2, y - 5 * DIGIT_SCALE / 2);
-        draw_digit(&mut picture, left, top, step.number.unsigned_abs() as usize);
-        let mut sign = 0;
-        if step.number < 0 {
-            sign = 3 * DIGIT_SCALE;
-            let top = y - DIGIT_SCALE / 2;
-            fill(&mut picture, left - sign, top, 2 * DIGIT_SCALE, DIGIT_SCALE);
-        }
-        if *side_of(&mut margins, step.side) == step.margin {
-            const SPACE: i32 = 7;
-            let (left, top) = (left - sign - SPACE, top - SPACE);
-            let (width, height) = (3 * DIGIT_SCALE + sign, 5 * DIGIT_SCALE);
-            invert(
-                &mut picture,
-                left,
-                top,
-                width + 2 * SPACE,
-                height + 2 * SPACE,
-            );
-        }
-    }
 
-    let (x, y) = middle(area);
-    let (left, top) = (x - BUTTON_SIZE / 2, y - BUTTON_SIZE / 2);
-    draw_frame(&mut picture, left, top, BUTTON_SIZE, BUTTON_SIZE);
-    // A short stroke down, and a long one up
-    for i in 0..12 {
-        fill(&mut picture, x - 20 + i, y + i, 7, 7);
+    let size = controls_distance(controls) - 8;
+    for side in SIDES {
+        // A small frame, with a thick line at the border that moves
+        const THICK: i32 = 9;
+        let (x, y) = controls_of(controls, side);
+        let (width, height) = (size * 3 / 4, size / 2);
+        let (left, top) = (x - width / 2, y - height / 2);
+        draw_frame(&mut picture, left, top, width, height);
+        let [x, y, width, height] = match side {
+            Side::Top => [left, top, width, THICK],
+            Side::Right => [left + width - THICK, top, THICK, height],
+            Side::Bottom => [left, top + height - THICK, width, THICK],
+            Side::Left => [left, top, THICK, height],
+        };
+        fill(&mut picture, x, y, width, height);
     }
-    for i in 0..24 {
-        fill(&mut picture, x - 9 + i, y + 11 - i, 7, 7);
-    }
-    if is_accepted {
-        invert(&mut picture, left, top, BUTTON_SIZE, BUTTON_SIZE);
+    for Button { action, target, .. } in buttons(controls) {
+        let (x, y) = target;
+        match action {
+            Action::Accept => draw_check_mark(&mut picture, target, pressed == Some(action)),
+            Action::Move(side, change) => {
+                let (left, top) = (x - size / 2, y - size / 2);
+                draw_frame(&mut picture, left, top, size, size);
+                draw_arrow(&mut picture, target, size, side, change);
+                if pressed == Some(action) {
+                    invert(&mut picture, left, top, size, size);
+                }
+            }
+        }
     }
     picture
 }
@@ -642,15 +748,16 @@ mod tests {
         }
     }
 
-    type Outcome = Result<Option<(Calibration, Margins)>>;
+    type Outcome = Result<Option<Findings>>;
 
     /// Someone who taps on the crosses of a display with this touch panel. `finger` moves
-    /// the position on the touch panel, given the number of the tap. Taps on the numbers of
-    /// `chosen` before accepting the frame.
-    fn calibrate(
+    /// the position on the touch panel, given the number of the tap. Moves the borders of the
+    /// page and of the strip before accepting them.
+    fn calibrate_with_moves(
         degrees: u16,
         panel: Calibration,
-        chosen: &[(Side, i32)],
+        page_moves: &[(Side, i32)],
+        strip_moves: &[(Side, i32)],
         finger: impl Fn(usize, Point) -> Point,
     ) -> (Outcome, Vec<Prompt>, TestDisplay, tempfile::TempDir) {
         let state = tempfile::tempdir().unwrap();
@@ -670,7 +777,7 @@ mod tests {
         let (sender, touches) = channel();
         let mut prompts = vec![];
         let mut taps = 0;
-        let mut last_targets = VecDeque::new();
+        let mut last_targets: VecDeque<Point> = VecDeque::new();
         let should_stop = AtomicBool::new(false);
         let mut display = TestDisplay::default();
         let result = run(
@@ -684,18 +791,25 @@ mod tests {
                     x: x as f32 / width as f32,
                     y: y as f32 / height as f32,
                 };
-                if let Prompt::Check(area) = prompt {
-                    let number = |&(side, number): &(Side, i32)| {
-                        let is_chosen = |step: &Step| step.side == side && step.number == number;
-                        let step = steps(rotation, area).find(is_chosen).unwrap();
-                        pixel(step.target)
+                let taps_on = |controls: Area, moves: &[(Side, i32)]| {
+                    let moves = moves.iter().map(|&(side, step)| Action::Move(side, step));
+                    let position = |action| {
+                        let mut buttons = buttons(controls).into_iter();
+                        let button = buttons.find(|button| button.action == action);
+                        pixel(button.unwrap().target)
                     };
-                    last_targets = chosen.iter().map(number).collect();
-                    last_targets.push_back(pixel(middle(area)));
+                    moves.chain([Action::Accept]).map(position).collect()
+                };
+                match prompt {
+                    Prompt::Page(area) => last_targets = taps_on(area, page_moves),
+                    Prompt::Strip { page, .. } => last_targets = taps_on(page, strip_moves),
+                    _ => {}
                 }
                 let target = match prompt {
                     Prompt::Tap { target, .. } => Some(target),
-                    Prompt::Check(_) | Prompt::Margin(..) => last_targets.pop_front(),
+                    Prompt::Page(_) | Prompt::Strip { .. } | Prompt::Border(..) => {
+                        last_targets.pop_front()
+                    }
                     Prompt::Missed(..) => {
                         should_stop.store(true, Ordering::Relaxed);
                         None
@@ -721,6 +835,14 @@ mod tests {
         (result, prompts, display, state)
     }
 
+    fn calibrate(
+        degrees: u16,
+        panel: Calibration,
+        finger: impl Fn(usize, Point) -> Point,
+    ) -> (Outcome, Vec<Prompt>, TestDisplay, tempfile::TempDir) {
+        calibrate_with_moves(degrees, panel, &[], &[], finger)
+    }
+
     const SMALL: Calibration = Calibration([0.75, 0.0, 0.125, 0.0, 0.8, 0.2]);
 
     fn assert_close(found: Calibration, expected: Calibration, max_pixels: f32) {
@@ -734,12 +856,18 @@ mod tests {
         let mirrored = Calibration([-0.75, 0.0, 0.875, 0.0, -0.8, 1.0]);
         let turned = Calibration([0.0, 0.75, 0.125, -0.8, 0.0, 1.0]);
         for panel in [SMALL, mirrored, turned] {
-            let (result, prompts, display, state) = calibrate(0, panel, &[], |_, point| point);
-            let (found, margins) = result.unwrap().unwrap();
+            let (result, prompts, display, state) = calibrate(0, panel, |_, point| point);
+            let Findings {
+                calibration: found,
+                margins,
+                strip,
+            } = result.unwrap().unwrap();
             assert_close(found, panel, 1.0);
             assert_eq!(margins, Margins::default());
-            // Three crosses, the second ones, four crosses, the frame, the check mark
-            assert_eq!(display.partials, [10]);
+            assert_eq!(strip, Some(STRIP));
+            // Three crosses, the second ones, four crosses, the frame, the check mark. Then the
+            // strip, and the check mark
+            assert_eq!(display.partials, [10, 1]);
             assert!(!display.has_power);
             assert!(!prompts.contains(&Prompt::TapAgain));
             assert_eq!(Calibration::load(state.path()).unwrap(), Some(found));
@@ -756,19 +884,19 @@ mod tests {
                 &corners.map(|touch| (touch, rotation.page_to_panel_point(SMALL.apply(touch)))),
             )
             .unwrap();
-            let (result, ..) = calibrate(degrees, panel, &[], |_, point| point);
-            assert_close(result.unwrap().unwrap().0, panel, 1.0);
+            let (result, ..) = calibrate(degrees, panel, |_, point| point);
+            assert_close(result.unwrap().unwrap().calibration, panel, 1.0);
         }
     }
 
     #[test]
     fn a_shaky_finger_is_good_enough() {
         // Up to 7 pixels in each direction
-        let (result, prompts, ..) = calibrate(0, SMALL, &[], |tap, Point { x, y }| Point {
+        let (result, prompts, ..) = calibrate(0, SMALL, |tap, Point { x, y }| Point {
             x: x + [0.01, -0.01, 0.005, -0.005][tap % 4],
             y: y + [-0.01, 0.005, 0.01][tap % 3],
         });
-        assert_close(result.unwrap().unwrap().0, SMALL, 15.0);
+        assert_close(result.unwrap().unwrap().calibration, SMALL, 15.0);
         assert!(!prompts.contains(&Prompt::TapAgain));
     }
 
@@ -784,7 +912,7 @@ mod tests {
             (vec![7, 10], 1, 1),
             (vec![2, 10], 1, 1),
         ] {
-            let (result, prompts, display, _) = calibrate(0, SMALL, &[], |tap, point| {
+            let (result, prompts, display, _) = calibrate(0, SMALL, |tap, point| {
                 if wrong.contains(&tap) {
                     Point {
                         x: 1.0 - point.x,
@@ -794,7 +922,7 @@ mod tests {
                     point
                 }
             });
-            assert_close(result.unwrap().unwrap().0, SMALL, 1.0);
+            assert_close(result.unwrap().unwrap().calibration, SMALL, 1.0);
             let count = |wanted: fn(&Prompt) -> bool| {
                 prompts.iter().filter(|prompt| wanted(prompt)).count()
             };
@@ -809,11 +937,11 @@ mod tests {
                 "{wrong:?}"
             );
             // One refresh per cross, as the last one goes along with the next picture. Then
-            // the check mark. The last cross is still there if it is needed again
+            // the check mark, the strip and the check mark. The last cross is still there if it is needed again
             let taps = count(|prompt| matches!(prompt, Prompt::Tap { .. }));
             let stays = u32::from(wrong == [9]);
             let refreshes = display.partials.len() as u32 + display.partials.iter().sum::<u32>();
-            assert_eq!(refreshes, taps as u32 + 2 - stays, "{wrong:?}");
+            assert_eq!(refreshes, taps as u32 + 4 - stays, "{wrong:?}");
         }
     }
 
@@ -821,11 +949,11 @@ mod tests {
     fn notices_a_tap_beside_a_cross_in_a_corner() {
         for corner in 5..=8 {
             // A bit more than 1 cm too high
-            let (result, prompts, ..) = calibrate(0, SMALL, &[], |tap, Point { x, y }| Point {
+            let (result, prompts, ..) = calibrate(0, SMALL, |tap, Point { x, y }| Point {
                 x,
                 y: if tap == corner { y - 0.08 } else { y },
             });
-            assert_close(result.unwrap().unwrap().0, SMALL, 1.0);
+            assert_close(result.unwrap().unwrap().calibration, SMALL, 1.0);
             let retries = prompts
                 .iter()
                 .filter(|prompt| **prompt == Prompt::TapOneAgain);
@@ -836,11 +964,11 @@ mod tests {
     #[test]
     fn accepts_a_touch_panel_that_is_wrong_in_a_corner() {
         // Always 1 cm too high there
-        let (result, prompts, ..) = calibrate(0, SMALL, &[], |_, Point { x, y }| Point {
+        let (result, prompts, ..) = calibrate(0, SMALL, |_, Point { x, y }| Point {
             x,
             y: if x > 0.7 && y < 0.3 { y - 0.07 } else { y },
         });
-        assert_close(result.unwrap().unwrap().0, SMALL, 40.0);
+        assert_close(result.unwrap().unwrap().calibration, SMALL, 40.0);
         let retries = prompts
             .iter()
             .filter(|prompt| **prompt == Prompt::TapOneAgain);
@@ -854,20 +982,21 @@ mod tests {
             2 | 6 => Point { x: 0.1, y: 0.1 },
             _ => point,
         };
-        let (result, _, display, _) = calibrate(0, SMALL, &[], wrong);
-        assert_close(result.unwrap().unwrap().0, SMALL, 1.0);
-        assert_eq!(display.partials, [11, 6]);
+        let (result, _, display, _) = calibrate(0, SMALL, wrong);
+        assert_close(result.unwrap().unwrap().calibration, SMALL, 1.0);
+        assert_eq!(display.partials, [11, 8]);
     }
 
     #[test]
     fn trims_the_sides_that_the_frame_hides() {
-        // Changes the mind about the top
-        let chosen = [
-            (Side::Top, 1),
-            (Side::Left, 4),
-            (Side::Top, -2),
-            (Side::Right, -1),
-            (Side::Bottom, 0),
+        // Changes the mind about the left side, and can't leave the display at the bottom
+        let moves = [
+            (Side::Top, -STEP),
+            (Side::Left, STEP),
+            (Side::Left, STEP),
+            (Side::Right, STEP),
+            (Side::Bottom, STEP),
+            (Side::Left, -STEP),
         ];
         for degrees in [0, 180] {
             let rotation = Rotation::try_from(degrees).unwrap();
@@ -876,56 +1005,142 @@ mod tests {
                 &corners.map(|touch| (touch, rotation.page_to_panel_point(SMALL.apply(touch)))),
             )
             .unwrap();
-            let (result, _, display, state) = calibrate(degrees, panel, &chosen, |_, point| point);
+            let (result, _, display, state) =
+                calibrate_with_moves(degrees, panel, &moves, &[], |_, point| point);
             let expected = Margins {
-                top: -16,
-                right: -8,
-                left: 32,
-                ..Margins::default()
+                top: -STEP,
+                right: -STEP,
+                bottom: 0,
+                left: STEP,
             };
-            assert_eq!(result.unwrap().unwrap().1, expected);
-            // Every tap but the one on the 0 that was chosen already
-            assert_eq!(display.partials, [14]);
+            assert_eq!(result.unwrap().unwrap().margins, expected);
+            assert!(display.partials.iter().all(|&partials| partials <= 20));
             assert_eq!(Margins::load(state.path()).unwrap(), Some(expected));
         }
     }
 
+    /// Above `SMALL`
+    const STRIP: Area = Area {
+        x: 0,
+        y: 0,
+        width: 960,
+        height: 136,
+    };
+
     #[test]
-    fn only_offers_steps_on_the_display() {
-        // Its lower side is the one of the display
-        let area = SMALL.area(Rotation::None).unwrap();
-        let numbers = |side| -> Vec<i32> {
-            steps(Rotation::None, area)
-                .filter(|step| step.side == side)
-                .map(|step| step.number)
-                .collect()
+    fn moves_the_borders_of_the_strip() {
+        let (back, forth) = (-STEP, STEP);
+        let moves = [
+            (Side::Left, forth),
+            (Side::Left, forth),
+            (Side::Top, forth),
+            (Side::Right, back),
+            (Side::Left, back),
+            (Side::Bottom, back),
+            // It can't leave the display
+            (Side::Top, back),
+            (Side::Top, back),
+        ];
+        let expected = Area {
+            x: 4,
+            y: 0,
+            width: 952,
+            height: 132,
         };
-        assert_eq!(numbers(Side::Top), [-2, -1, 0, 1, 2, 3, 4]);
-        assert_eq!(numbers(Side::Bottom), [0, 1, 2, 3, 4]);
-    }
-
-    #[test]
-    fn numbers_react_to_taps_around_them() {
-        let area = SMALL.area(Rotation::None).unwrap();
-        let hit =
-            |x, y| tapped_step(Rotation::None, area, x, y).map(|step| (step.side, step.number));
-        for step in steps(Rotation::None, area) {
-            let expected = Some((step.side, step.number));
-            let (x, y) = step.target;
-            for (dx, dy) in [(0, 0), (25, 25), (-25, 25), (25, -25), (-25, -25)] {
-                assert_eq!(hit(x + dx, y + dy), expected);
-            }
-            let [left, top, width, height] = step.line;
-            assert_eq!(hit(left + width / 2, top + height / 2), expected);
+        for degrees in [0, 180] {
+            let rotation = Rotation::try_from(degrees).unwrap();
+            let corners = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)].map(|(x, y)| Point { x, y });
+            let panel = Calibration::fit(
+                &corners.map(|touch| (touch, rotation.page_to_panel_point(SMALL.apply(touch)))),
+            )
+            .unwrap();
+            let (result, prompts, display, state) =
+                calibrate_with_moves(degrees, panel, &[], &moves, |_, point| point);
+            assert_eq!(result.unwrap().unwrap().strip, Some(expected));
+            assert_eq!(Area::load_strip(state.path()).unwrap(), Some(expected));
+            let moved = prompts
+                .iter()
+                .filter(|prompt| matches!(prompt, Prompt::Border(..)));
+            assert_eq!(moved.count(), moves.len());
+            // Two per tap: the button turns black, then white with the new border. And the
+            // check mark
+            assert_eq!(display.partials, [10, 17]);
         }
-        let (x, y) = middle(area);
-        assert_eq!(hit(x, y), None);
     }
 
     #[test]
-    fn saves_nothing_if_nobody_accepts_the_frame() {
-        let (result, prompts, display, state) = calibrate(0, SMALL, &[], |tap, point| match tap {
-            10 => Point { x: 0.3, y: 0.3 },
+    fn a_strip_keeps_a_minimum_size() {
+        for side in SIDES {
+            let outwards = match side {
+                Side::Top | Side::Left => -STEP,
+                Side::Bottom | Side::Right => STEP,
+            };
+            let strip = (0..500).fold(STRIP, |strip, _| {
+                move_border(strip, STRIP, MIN_STRIP_SIZE, side, -outwards)
+            });
+            assert_eq!(strip.width.min(strip.height), MIN_STRIP_SIZE);
+            let back = (0..500).fold(strip, |strip, _| {
+                move_border(strip, STRIP, MIN_STRIP_SIZE, side, outwards)
+            });
+            assert_eq!(back, STRIP);
+        }
+    }
+
+    #[test]
+    fn there_is_no_strip_without_space() {
+        let full = Calibration::default();
+        let (result, prompts, ..) = calibrate(0, full, |_, point| point);
+        assert_eq!(result.unwrap().unwrap().strip, None);
+        assert_eq!(prompts.last(), Some(&Prompt::Accepted));
+        assert!(
+            !prompts
+                .iter()
+                .any(|prompt| matches!(prompt, Prompt::Strip { .. }))
+        );
+    }
+
+    #[test]
+    fn saves_nothing_if_nobody_accepts_the_strip() {
+        let (result, _, display, state) = calibrate(0, SMALL, |tap, point| match tap {
+            11 => Point { x: 0.3, y: 0.35 },
+            _ => point,
+        });
+        assert_eq!(result.unwrap(), None);
+        assert!(!display.has_power);
+        assert_eq!(Calibration::load(state.path()).unwrap(), None);
+        assert_eq!(Area::load_strip(state.path()).unwrap(), None);
+    }
+
+    #[test]
+    fn controls_fit_next_to_each_other() {
+        for (width, height) in [(907, 566), (510, 700), (960, 300), (300, 300)] {
+            let page = Area {
+                x: 20,
+                y: 100,
+                width,
+                height,
+            };
+            let buttons = buttons(page);
+            for button in &buttons {
+                let (x, y) = button.target;
+                let hits = buttons.iter().filter(|other| other.is_hit(x, y)).count();
+                assert_eq!(hits, 1, "{width} x {height}: {:?}", button.action);
+                for (dx, dy) in [(-1, -1), (1, 1)] {
+                    let (x, y) = (x + dx * button.reach, y + dy * button.reach);
+                    let hit = buttons.iter().filter(|other| other.is_hit(x, y));
+                    assert_eq!(hit.count(), 1, "{width} x {height}: {:?}", button.action);
+                }
+                let half = controls_distance(page) / 2;
+                assert!(x - half >= 20 && x + half <= 20 + width as i32);
+                assert!(y - half >= 100 && y + half <= 100 + height as i32);
+            }
+        }
+    }
+
+    #[test]
+    fn saves_nothing_if_nobody_accepts_the_page() {
+        let (result, prompts, display, state) = calibrate(0, SMALL, |tap, point| match tap {
+            10 => Point { x: 0.3, y: 0.35 },
             _ => point,
         });
         assert_eq!(result.unwrap(), None);

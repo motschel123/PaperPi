@@ -90,6 +90,27 @@ in {
       };
     };
 
+    strip = mkOption {
+      type = types.nullOr (types.submodule {
+        options = lib.genAttrs ["x" "y" "width" "height"] (_:
+          mkOption {
+            type = types.ints.unsigned;
+            description = "In pixels, seen upright.";
+          });
+      });
+      default = null;
+      example = {
+        x = 8;
+        y = 4;
+        width = 944;
+        height = 100;
+      };
+      description = ''
+        The part of the display above the touch panel that can be seen. Stays white for now.
+        Uses the result of `paperpi-calibrate` if not set.
+      '';
+    };
+
     # The limits protect the panel. The program refuses others, too.
     refresh = {
       fullIntervalSecs = setting (types.addCheck types.ints.unsigned (secs: secs >= 120)) 120 "Seconds between two full refreshes while the dashboard runs, at least 120.";
@@ -106,7 +127,7 @@ in {
 
   config = lib.mkIf cfg.enable {
     services.paperpi.settings = {
-      inherit (cfg) url rotation scale extraCss devtoolsPort touch refresh;
+      inherit (cfg) url rotation scale extraCss devtoolsPort touch strip refresh;
       browser = lib.getExe cfg.browser;
       stateDir = "/var/lib/paperpi";
       cacheDir = "/run/paperpi/cache";

@@ -25,6 +25,12 @@
           left = -8;
         };
       };
+      strip = {
+        x = 8;
+        y = 4;
+        width = 944;
+        height = 100;
+      };
       refresh = {
         fullIntervalSecs = 600;
         touchPartials = 3;
@@ -39,6 +45,7 @@
     "a panel that never sleeps" = {refresh.sleepAfterSecs = 601;};
     "a picture older than a day" = {refresh.maxAgeSecs = 86401;};
     "an unknown rotation" = {rotation = 45;};
+    "an incomplete strip" = {strip = {x = 8;};};
     "an incomplete calibration" = {touch.calibration = [1 0 0];};
   };
   isRefused = service: !(builtins.tryEval (builtins.deepSeq (settingsOf (accepted.minimal // service)) true)).success;

@@ -10,7 +10,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use clap::{Parser, Subcommand};
 use paperpi::app::{self, Config};
 use paperpi::calibrate::{self, Prompt};
-use paperpi::calibration::{Calibration, Margins};
+use paperpi::calibration::{Area, Calibration, Margins};
 use paperpi::display::PngFiles;
 use paperpi::touch::Touch;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
@@ -114,14 +114,16 @@ fn calibrate(config: &Config) -> Result<()> {
     // Positions as the touch panel reports them
     let (_sender, touches) = listen(config, Calibration::default());
     let result = calibrate::run(config, &mut panel, &touches, &should_stop, &mut explain)?;
-    let Some((Calibration(matrix), margins)) = result else {
+    let Some(findings) = result else {
         say!("Stopped, nothing was saved.");
         return Ok(());
     };
     say!("Saved. PaperPi uses it from now on.");
-    if config.touch.calibration.is_some() || config.touch.margins.is_some() {
+    let touch = &config.touch;
+    if touch.calibration.is_some() || touch.margins.is_some() || config.strip.is_some() {
         say!("But your NixOS settings have another one, which comes first. Remove or replace it.");
     }
+    let Calibration(matrix) = findings.calibration;
     // Nix needs parentheses around negative numbers in lists
     let numbers = matrix.map(|number| {
         if number < 0.0 {
@@ -131,15 +133,26 @@ fn calibrate(config: &Config) -> Result<()> {
         }
     });
     say!("To keep it in your NixOS settings, also on a new SD card:");
-    say!("  services.paperpi.touch = {{");
-    say!("    calibration = [{}];", numbers.join(" "));
+    say!("  services.paperpi = {{");
+    say!("    touch = {{");
+    say!("      calibration = [{}];", numbers.join(" "));
     let Margins {
         top,
         right,
         bottom,
         left,
-    } = margins;
-    say!("    margins = {{ top = {top}; right = {right}; bottom = {bottom}; left = {left}; }};");
+    } = findings.margins;
+    say!("      margins = {{ top = {top}; right = {right}; bottom = {bottom}; left = {left}; }};");
+    say!("    }};");
+    if let Some(strip) = findings.strip {
+        let Area {
+            x,
+            y,
+            width,
+            height,
+        } = strip;
+        say!("    strip = {{ x = {x}; y = {y}; width = {width}; height = {height}; }};");
+    }
     say!("  }};");
     Ok(())
 }
@@ -164,23 +177,22 @@ fn explain(prompt: Prompt) {
                 pixels.ceil()
             );
         }
-        Prompt::Check(area) => {
+        Prompt::Page(area) => {
             say!("The page will be inside the frame on the display ({area}).");
-            say!("The lines at each side show where else the page could end. Tap the number of");
-            say!("the outermost line that you can see completely, for every side to change.");
+            say!("Tap the arrows to move its borders, until you can see the whole frame and it is");
+            say!("as large as possible. The thick line between two arrows shows which border they");
+            say!("move. Then tap the check mark in the middle, or press Ctrl-C to change nothing.");
+        }
+        Prompt::Strip { strip, .. } => {
+            say!("Now the strip above the touch panel, inside the frame at the top ({strip}).");
+            say!("Move its borders in the same way, until you can see the whole frame.");
             say!("Tap the check mark in the middle to save, or press Ctrl-C to change nothing.");
         }
-        Prompt::Margin(side, margin, (x, y)) => {
-            let change = match margin {
-                0 => "at the frame".into(),
-                ..0 => format!("{} pixels larger", -margin),
-                _ => format!("{margin} pixels smaller"),
-            };
-            say!("{side:?}: {change} (tapped at {x} from the left, {y} from the top)");
+        Prompt::Border(side, strip) => {
+            say!("{side:?} moved: {strip}");
         }
         Prompt::Missed(x, y) => {
-            say!("Nothing to tap at {x} from the left and {y} from the top.");
-            say!("Tap a number, or the check mark in the middle");
+            say!("Nothing to tap at {x} from the left and {y} from the top, please try again");
         }
         Prompt::Accepted => {
             say!("Accepted");

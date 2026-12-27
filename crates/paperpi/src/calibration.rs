@@ -13,8 +13,9 @@ use crate::orientation::{Point, Rotation};
 
 const FILE_NAME: &str = "touch-calibration.json";
 const MARGINS_FILE_NAME: &str = "touch-margins.json";
+const STRIP_FILE_NAME: &str = "strip.json";
 /// A smaller area can only be a mistake.
-const MIN_AREA_SIZE: u32 = 100;
+pub const MIN_AREA_SIZE: u32 = 100;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -142,6 +143,17 @@ pub struct Margins {
 }
 
 impl Margins {
+    /// The opposite of `Area::without`: what turns `area` into `page`.
+    pub fn between(area: Area, page: Area) -> Self {
+        let distance = |from: u32, to: u32| to as i32 - from as i32;
+        Self {
+            top: distance(area.y, page.y),
+            right: distance(page.x + page.width, area.x + area.width),
+            bottom: distance(page.y + page.height, area.y + area.height),
+            left: distance(area.x, page.x),
+        }
+    }
+
     /// The result of the last calibration, if any.
     pub fn load(state_dir: &Path) -> Result<Option<Self>> {
         load(&state_dir.join(MARGINS_FILE_NAME))
@@ -175,7 +187,8 @@ fn determinant(m: &[[f64; 3]; 3]) -> f64 {
 }
 
 /// A part of the display in pixels, seen upright.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Area {
     pub x: u32,
     pub y: u32,
@@ -208,6 +221,23 @@ impl Area {
             height,
         }
         .check()
+    }
+
+    /// The part above the touch panel that can be seen, as the last calibration found it.
+    pub fn load_strip(state_dir: &Path) -> Result<Option<Self>> {
+        load(&state_dir.join(STRIP_FILE_NAME))
+    }
+
+    /// Forgets the last one if there is none anymore.
+    pub fn store_strip(strip: Option<Self>, state_dir: &Path) -> io::Result<()> {
+        let path = state_dir.join(STRIP_FILE_NAME);
+        match strip {
+            Some(strip) => store(&strip, &path),
+            None => match fs::remove_file(path) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+                _ => Ok(()),
+            },
+        }
     }
 
     fn check(self) -> Result<Self> {
@@ -357,6 +387,7 @@ mod tests {
             height: 534,
         };
         assert_eq!(area.without(margins, Rotation::None).unwrap(), expected);
+        assert_eq!(Margins::between(area, expected), margins);
         assert_eq!(
             area.without(Margins::default(), Rotation::None).unwrap(),
             area
@@ -391,6 +422,21 @@ mod tests {
         assert_eq!(Margins::load(dir.path()).unwrap(), None);
         margins.store(dir.path()).unwrap();
         assert_eq!(Margins::load(dir.path()).unwrap(), Some(margins));
+    }
+
+    #[test]
+    fn remembers_the_strip_until_there_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let strip = Some(Area {
+            x: 8,
+            y: 4,
+            width: 900,
+            height: 90,
+        });
+        for strip in [None, strip, None] {
+            Area::store_strip(strip, dir.path()).unwrap();
+            assert_eq!(Area::load_strip(dir.path()).unwrap(), strip);
+        }
     }
 
     #[test]

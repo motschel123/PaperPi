@@ -131,6 +131,7 @@ services.paperpi = {
 | `touch.device` | finds one | Input device of the touch panel |
 | `touch.calibration` | last result | See [Calibrate the touch panel](#calibrate-the-touch-panel) |
 | `touch.margins` | last result | Pixels that the page leaves out at the `top`, `right`, `bottom` and `left`. Negative numbers make it larger |
+| `strip` | last result | `x`, `y`, `width` and `height` of the visible part above the touch panel, in pixels. White for now |
 | `refresh.fullIntervalSecs` | `120` | Seconds between full refreshes while the dashboard runs, or more |
 | `refresh.touchPartials` | `5` | Partial refreshes for touches until the next full one, or fewer |
 | `refresh.pagePartials` | `5` | The same for changes of the page itself |
@@ -169,11 +170,17 @@ across the touch panel. Each one disappears after its tap, and
 comes back if the tap was too far off. All of the first four have to be
 below the touch panel.
 
-At last, a frame shows where the page will be, with lines from -2 to 4 at each
-side, 8 pixels apart. To move a side, for example because the border of the touch panel
-hides it, tap the number of the outermost line there that you can see completely. The chosen
-numbers turn black. Tap the check mark in the middle to save, or press Ctrl-C to keep the old
-calibration. The dashboard then starts again.
+Then a frame shows where the page will be, with a check mark and two arrows for each border.
+The border of the touch panel can hide a part of the frame. Tap the arrows until you can see all
+of it, and it is as large as possible. An arrow turns black while you touch it, and moves the
+border by 4 pixels, about 1 mm. The thick line between two arrows shows which border they move.
+Then tap the check mark in the middle.
+
+If there is space above the touch panel, the last step does the same with a frame around this
+strip. The arrows stay on the touch panel. The strip is white for now, but its size is stored.
+
+Tap the check mark to save, or press Ctrl-C at any time to keep the old calibration. The
+dashboard then starts again.
 
 Unlike the dashboard, the calibration doesn't wait between full refreshes, and may do up to
 20 partial ones in a row, so that every tap shows right away. Don't run it over and over.

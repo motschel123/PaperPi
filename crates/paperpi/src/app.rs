@@ -56,6 +56,10 @@ pub struct Config {
     pub devtools_port: u16,
     #[serde(default)]
     pub touch: touch::Settings,
+    /// The part above the touch panel that can be seen. Uses the result of `paperpi calibrate`
+    /// if not set.
+    #[serde(default)]
+    pub strip: Option<Area>,
     #[serde(default)]
     pub refresh: Limits,
 }
