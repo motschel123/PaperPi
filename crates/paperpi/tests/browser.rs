@@ -1,9 +1,10 @@
 //! Tests with a real browser. Need `PAPERPI_TEST_BROWSER`, the path of Chromium or Chrome.
 
 use std::error::Error;
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -106,6 +107,7 @@ const fn at(x: f32, y: f32) -> Point {
 enum Refresh {
     Full,
     Partial(Region),
+    Clear,
 }
 
 /// Checks that partial refreshes fit to what is shown, and tells about all of them.
@@ -132,6 +134,13 @@ impl Display for TestDisplay {
         Ok(self.refreshes.send((Refresh::Partial(region), frame))?)
     }
 
+    fn clear(&mut self) -> Result<()> {
+        self.shown = None;
+        // Nobody listens anymore if the test is over
+        let _ = self.refreshes.send((Refresh::Clear, Frame::white()));
+        Ok(())
+    }
+
     fn sleep(&mut self) -> Result<()> {
         Ok(())
     }
@@ -143,7 +152,7 @@ struct Dashboard {
     touches: Sender<Touch>,
     should_stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<Result<()>>>,
-    _state: TempDir,
+    state: TempDir,
 }
 
 impl Dashboard {
@@ -173,7 +182,7 @@ impl Dashboard {
             touches,
             should_stop,
             thread: Some(thread),
-            _state: state,
+            state,
         }
     }
 
@@ -186,7 +195,7 @@ impl Dashboard {
     fn next_partial(&self) -> Region {
         match self.next() {
             (Refresh::Partial(region), _) => region,
-            (Refresh::Full, _) => panic!("full refresh"),
+            (other, _) => panic!("{other:?}"),
         }
     }
 
@@ -205,6 +214,10 @@ impl Dashboard {
     fn stop(mut self) {
         self.should_stop.store(true, Ordering::Relaxed);
         self.thread.take().unwrap().join().unwrap().unwrap();
+        let last = self.refreshes.try_iter().last();
+        assert!(matches!(last, Some((Refresh::Clear, _))), "not cleared");
+        // The next start doesn't wait
+        assert!(!self.state.path().join("last-full-refresh.json").exists());
     }
 }
 
@@ -470,4 +483,35 @@ fn the_end_of_every_burst_of_changes_is_shown() {
     assert_eq!(seen, (1..=BURSTS).collect::<Vec<_>>());
     dashboard.assert_quiet(Duration::from_secs(1));
     dashboard.stop();
+}
+
+#[test]
+#[ignore = "needs a browser"]
+fn stopping_is_not_an_error() {
+    let state = tempfile::tempdir().unwrap();
+    let config = state.path().join("config.json");
+    let settings = json!({
+        "url": serve_page(DASHBOARD),
+        "browser": executable(),
+        "stateDir": state.path(),
+    });
+    std::fs::write(&config, settings.to_string()).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_paperpi"))
+        .args(["run", "--png"])
+        .arg(state.path().join("png"))
+        .arg(&config)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert!(output.any(|line| line.unwrap().contains("The page is loaded")));
+    thread::sleep(Duration::from_secs(2));
+    let id = child.id().to_string();
+    assert!(Command::new("kill").arg(id).status().unwrap().success());
+    // Otherwise its output can block it
+    thread::spawn(move || output.for_each(drop));
+    let result = child.wait_with_output().unwrap();
+    let errors = String::from_utf8_lossy(&result.stderr);
+    assert!(result.status.success(), "{errors}");
 }

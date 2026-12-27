@@ -44,7 +44,6 @@ const MAX_RETRIES: usize = 3;
 const TICK: Duration = Duration::from_millis(100);
 /// After a tap, as some touch panels report another one when the finger leaves.
 const TAP_BREAK: Duration = Duration::from_millis(if cfg!(test) { 5 } else { 500 });
-const WAIT_MESSAGE_INTERVAL: Duration = Duration::from_secs(15);
 /// Cut the power of the display if nobody taps for this long.
 const SLEEP_AFTER: Duration = Duration::from_secs(20);
 
@@ -53,9 +52,6 @@ const WHITE: Luma<u8> = Luma([255]);
 /// What the user has to know or do.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Prompt {
-    /// The panel needs a break between two full refreshes. Tells the remaining time now and
-    /// then.
-    Wait(Duration),
     Drawing,
     Tap {
         number: usize,
@@ -98,11 +94,11 @@ pub fn run(
     prompt: &mut dyn FnMut(Prompt),
 ) -> Result<Option<(Calibration, Margins)>> {
     std::fs::create_dir_all(&config.state_dir)?;
+    // The dashboard comes back without a break, however this ends
+    LastRefresh::new(&config.state_dir).forget()?;
     let mut session = Session {
         rotation: config.rotation,
         display,
-        last_refresh: LastRefresh::new(&config.state_dir),
-        interval: Duration::from_secs(config.refresh.full_interval_secs),
         shown: None,
         partials: 0,
         max_partials: config.refresh.touch_partials + config.refresh.page_partials,
@@ -128,9 +124,6 @@ type Pair = (Point, Point);
 struct Session<'a, D> {
     rotation: Rotation,
     display: &'a mut D,
-    last_refresh: LastRefresh,
-    /// Between two full refreshes
-    interval: Duration,
     shown: Option<Frame>,
     /// Partial refreshes since the full one
     partials: u32,
@@ -148,9 +141,6 @@ impl<D: Display> Session<'_, D> {
     }
 
     fn calibrate(&mut self) -> Result<Option<(Calibration, Margins)>> {
-        if !self.wait_for_panel()? {
-            return Ok(None);
-        }
         let Some((first_pairs, _, area)) = self.measure(&FIRST_TARGETS, &[])? else {
             return Ok(None);
         };
@@ -167,37 +157,27 @@ impl<D: Display> Session<'_, D> {
         Ok(margins.map(|margins| (calibration, margins)))
     }
 
-    /// Until the next full refresh is possible.
-    fn remaining_break(&self) -> Result<Duration> {
-        let elapsed = self.last_refresh.elapsed()?;
-        Ok(elapsed.map_or(Duration::ZERO, |elapsed| {
-            self.interval.saturating_sub(elapsed)
-        }))
-    }
-
-    /// Returns whether to go on.
-    fn wait_for_panel(&mut self) -> Result<bool> {
-        let mut announced = None;
-        while !self.is_stopped() {
-            let wait = self.remaining_break()?;
-            if wait.is_zero() {
-                break;
-            }
-            if is_news(wait, announced) {
-                announced = Some(wait);
-                (self.prompt)(Prompt::Wait(wait));
-            }
-            std::thread::sleep(TICK);
-        }
-        Ok(!self.is_stopped())
-    }
-
-    /// Shows something new to look at.
+    /// Shows something new to look at. A good moment for a full refresh, which takes longer.
     fn show(&mut self, picture: &GrayImage) -> Result<()> {
         (self.prompt)(Prompt::Drawing);
-        self.update(picture)?;
+        self.refresh(picture, self.max_partials)?;
         self.ignore_early_touches();
         Ok(())
+    }
+
+    /// Shows the effect of a tap. This may exceed the limit of partial refreshes, but not by
+    /// much, and the dashboard starts with a full one.
+    fn update(&mut self, picture: &GrayImage) -> Result<()> {
+        self.refresh(picture, 2 * self.max_partials)
+    }
+
+    fn refresh(&mut self, picture: &GrayImage, max_partials: u32) -> Result<()> {
+        let new = self.frame(picture)?;
+        if self.shown.is_none() || self.partials >= max_partials {
+            self.full(new)
+        } else {
+            self.partial(new)
+        }
     }
 
     /// Drops everything since the last tap: echoes of it, and taps on the old picture.
@@ -208,19 +188,6 @@ impl<D: Display> Session<'_, D> {
         while self.touches.try_recv().is_ok() {}
     }
 
-    /// Unlike the dashboard, this may do more partial refreshes than the limit, so that every
-    /// tap has a visible effect without a break of minutes. It makes up for that with a full
-    /// refresh as soon as one is possible, and the dashboard starts with one, too.
-    fn update(&mut self, picture: &GrayImage) -> Result<()> {
-        let new = self.frame(picture)?;
-        let is_due = self.partials >= self.max_partials && self.remaining_break()?.is_zero();
-        if self.shown.is_none() || is_due {
-            self.full(new)
-        } else {
-            self.partial(new)
-        }
-    }
-
     fn frame(&self, picture: &GrayImage) -> Result<Frame> {
         Ok(Frame::from_gray(
             &self.rotation.page_to_panel(picture.clone()),
@@ -228,10 +195,8 @@ impl<D: Display> Session<'_, D> {
     }
 
     fn full(&mut self, new: Frame) -> Result<()> {
-        self.last_refresh.is_now()?;
         self.has_power = true;
         self.display.full(&new)?;
-        self.last_refresh.is_now()?;
         self.partials = 0;
         self.shown = Some(new);
         Ok(())
@@ -398,11 +363,6 @@ fn side_of(margins: &mut Margins, side: Side) -> &mut i32 {
         Side::Bottom => &mut margins.bottom,
         Side::Left => &mut margins.left,
     }
-}
-
-/// Whether to tell about the remaining time, given what was told last.
-fn is_news(remaining: Duration, announced: Option<Duration>) -> bool {
-    announced.is_none_or(|last| remaining + WAIT_MESSAGE_INTERVAL <= last)
 }
 
 fn fill(picture: &mut GrayImage, x: i32, y: i32, width: i32, height: i32) {
@@ -667,8 +627,13 @@ mod tests {
             assert!(shown == new);
             let partials = self.partials.last_mut().unwrap();
             *partials += 1;
+            assert!(*partials <= 20, "too many partial refreshes");
             self.has_power = true;
             Ok(())
+        }
+
+        fn clear(&mut self) -> Result<()> {
+            unreachable!("the calibration ends with a picture")
         }
 
         fn sleep(&mut self) -> Result<()> {
@@ -688,20 +653,12 @@ mod tests {
         chosen: &[(Side, i32)],
         finger: impl Fn(usize, Point) -> Point,
     ) -> (Outcome, Vec<Prompt>, TestDisplay, tempfile::TempDir) {
-        calibrate_with_interval(120, degrees, panel, chosen, finger)
-    }
-
-    fn calibrate_with_interval(
-        interval_secs: u64,
-        degrees: u16,
-        panel: Calibration,
-        chosen: &[(Side, i32)],
-        finger: impl Fn(usize, Point) -> Point,
-    ) -> (Outcome, Vec<Prompt>, TestDisplay, tempfile::TempDir) {
         let state = tempfile::tempdir().unwrap();
+        // The dashboard did a full refresh just now
+        let last_refresh = LastRefresh::new(state.path());
+        last_refresh.is_now().unwrap();
         let config: Config = serde_json::from_value(json!({
             "url": "", "browser": "", "stateDir": state.path(), "rotation": degrees,
-            "refresh": {"fullIntervalSecs": interval_secs},
         }))
         .unwrap();
         let rotation = config.rotation;
@@ -755,6 +712,11 @@ mod tests {
                     }
                 }
             },
+        );
+        assert_eq!(
+            last_refresh.elapsed().unwrap(),
+            None,
+            "the dashboard has to wait"
         );
         (result, prompts, display, state)
     }
@@ -850,7 +812,8 @@ mod tests {
             // the check mark. The last cross is still there if it is needed again
             let taps = count(|prompt| matches!(prompt, Prompt::Tap { .. }));
             let stays = u32::from(wrong == [9]);
-            assert_eq!(display.partials, [taps as u32 + 1 - stays], "{wrong:?}");
+            let refreshes = display.partials.len() as u32 + display.partials.iter().sum::<u32>();
+            assert_eq!(refreshes, taps as u32 + 2 - stays, "{wrong:?}");
         }
     }
 
@@ -886,14 +849,14 @@ mod tests {
     }
 
     #[test]
-    fn makes_up_for_many_partial_refreshes_once_it_can() {
+    fn makes_up_for_many_partial_refreshes() {
         let wrong = |tap, point| match tap {
             2 | 6 => Point { x: 0.1, y: 0.1 },
             _ => point,
         };
-        let (result, _, display, _) = calibrate_with_interval(0, 0, SMALL, &[], wrong);
+        let (result, _, display, _) = calibrate(0, SMALL, &[], wrong);
         assert_close(result.unwrap().unwrap().0, SMALL, 1.0);
-        assert_eq!(display.partials, [10, 7]);
+        assert_eq!(display.partials, [11, 6]);
     }
 
     #[test]
@@ -925,20 +888,6 @@ mod tests {
             assert_eq!(display.partials, [14]);
             assert_eq!(Margins::load(state.path()).unwrap(), Some(expected));
         }
-    }
-
-    #[test]
-    fn tells_the_remaining_time_every_15_seconds() {
-        let mut announced = None;
-        let mut messages = vec![];
-        for tenths in (1..=500).rev() {
-            let remaining = Duration::from_millis(tenths * 100);
-            if is_news(remaining, announced) {
-                announced = Some(remaining);
-                messages.push(remaining.as_secs());
-            }
-        }
-        assert_eq!(messages, [50, 35, 20, 5]);
     }
 
     #[test]

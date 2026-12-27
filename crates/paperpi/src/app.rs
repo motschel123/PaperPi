@@ -85,7 +85,8 @@ fn default_scale() -> f32 {
     1.0
 }
 
-/// Runs until `should_stop`, or until something fails. Leaves the display without power.
+/// Runs until `should_stop`, or until something fails. Leaves the display without power,
+/// and white unless something failed.
 pub fn run(
     config: &Config,
     display: impl Display + 'static,
@@ -170,10 +171,17 @@ pub fn run(
                         region.width, region.height
                     );
                 }
-                Job::Sleep => {}
+                Job::Sleep | Job::Clear => {}
             }
             worker.start(job)?;
         }
+    }
+    // Without a last refresh, the display is white already
+    if last_refresh.elapsed()?.is_some() {
+        println!("Clearing the display");
+        worker.clear()?;
+        // The next start shows the page right away
+        last_refresh.forget()?;
     }
     Ok(())
 }

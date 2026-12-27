@@ -277,10 +277,13 @@ impl Browser {
         let message = match self.socket.read() {
             Ok(Message::Text(text)) => serde_json::from_str::<Value>(&text)?,
             Ok(_) => return Ok(None),
+            // Interrupted by signals on Linux, for example the one to stop
             Err(tungstenite::Error::Io(error))
                 if matches!(
                     error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
                 ) =>
             {
                 return Ok(None);

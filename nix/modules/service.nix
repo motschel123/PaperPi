@@ -20,7 +20,7 @@
     systemctl=${config.systemd.package}/bin/systemctl
     if [ "$($systemctl is-active paperpi)" != inactive ]; then
       # Without a terminal, for example after a lost connection, `echo` fails
-      trap '$systemctl start --no-block paperpi; echo "Starting PaperPi again, the page follows within a few minutes" || true' EXIT
+      trap '$systemctl start --no-block paperpi; echo "Starting PaperPi again, the page follows in a moment" || true' EXIT
       echo "Pausing PaperPi"
       $systemctl stop paperpi
     fi
@@ -92,7 +92,7 @@ in {
 
     # The limits protect the panel. The program refuses others, too.
     refresh = {
-      fullIntervalSecs = setting (types.addCheck types.ints.unsigned (secs: secs >= 120)) 120 "Seconds between two full refreshes, at least 120.";
+      fullIntervalSecs = setting (types.addCheck types.ints.unsigned (secs: secs >= 120)) 120 "Seconds between two full refreshes while the dashboard runs, at least 120.";
       touchPartials = setting (types.ints.between 0 5) 5 "Partial refreshes for touches until the next full one.";
       pagePartials = setting (types.ints.between 0 5) 5 "Partial refreshes for changes of the page itself until the next full one.";
       cleanUpAfter = setting types.ints.positive 5 "Full refresh after this many partial ones, once nobody touches the panel.";
@@ -147,7 +147,7 @@ in {
         RestartSec = 10;
         # The program closes the browser itself, after the panel is asleep
         KillMode = "mixed";
-        # A full refresh has to finish first
+        # A full refresh has to finish first, then the panel turns white
         TimeoutStopSec = 90;
 
         User = "paperpi";

@@ -86,6 +86,8 @@ pub enum Job {
     },
     /// Deep sleep, then no power. The picture stays.
     Sleep,
+    /// Turns the panel white, at the end of the program.
+    Clear,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -192,7 +194,7 @@ impl Schedule {
                 self.shown = Some(new.clone());
                 self.has_power = true;
             }
-            Job::Sleep => self.has_power = false,
+            Job::Sleep | Job::Clear => self.has_power = false,
         }
         Some(job)
     }
@@ -305,6 +307,7 @@ mod tests {
                         Job::Full(_) => 'F',
                         Job::Partial { .. } => 'P',
                         Job::Sleep => 'S',
+                        Job::Clear => unreachable!("the schedule never ends"),
                     },
                 ));
                 self.schedule.done(self.now, &job);

@@ -17,6 +17,8 @@ pub trait Display: Send {
     fn full(&mut self, frame: &Frame) -> Result<()>;
     /// `old` is what the display shows now, also after `sleep`.
     fn partial(&mut self, old: &Frame, new: &Frame, region: Region) -> Result<()>;
+    /// Turns everything white.
+    fn clear(&mut self) -> Result<()>;
     /// Cuts the power. Does nothing if it is off already.
     fn sleep(&mut self) -> Result<()>;
 }
@@ -40,6 +42,7 @@ impl Worker {
                     Job::Full(frame) => display.full(frame),
                     Job::Partial { old, new, region } => display.partial(old, new, *region),
                     Job::Sleep => display.sleep(),
+                    Job::Clear => display.clear(),
                 };
                 let has_failed = result.is_err();
                 if finished.send(result.map(|()| job)).is_err() || has_failed {
@@ -65,6 +68,13 @@ impl Worker {
     /// A job that is done by now, if any.
     pub fn finished(&self) -> Result<Option<Job>> {
         self.results.try_recv().ok().transpose()
+    }
+
+    /// Turns the display white, once all other jobs are done.
+    pub fn clear(self) -> Result<()> {
+        self.start(Job::Clear)?;
+        while self.results.recv()?? != Job::Clear {}
+        Ok(())
     }
 }
 
@@ -127,6 +137,10 @@ impl Display for PngFiles {
             height,
         } = region;
         self.store(&format!("partial-{width}x{height}+{x}+{y}"), frame)
+    }
+
+    fn clear(&mut self) -> Result<()> {
+        self.store("clear", Frame::white())
     }
 
     fn sleep(&mut self) -> Result<()> {
@@ -208,6 +222,16 @@ mod panel {
             }
             epd.display_partial(&new.crop(region), region)?;
             self.is_ready_for_partial = true;
+            Ok(())
+        }
+
+        fn clear(&mut self) -> Result<()> {
+            self.is_ready_for_partial = false;
+            let epd = &mut self.hat()?.epd;
+            epd.init()?;
+            // Once leaves traces of the old picture
+            epd.clear()?;
+            epd.clear()?;
             Ok(())
         }
 

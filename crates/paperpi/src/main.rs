@@ -146,12 +146,6 @@ fn calibrate(config: &Config) -> Result<()> {
 
 fn explain(prompt: Prompt) {
     match prompt {
-        Prompt::Wait(time) => {
-            say!(
-                "The panel needs a break after its last refresh, {} seconds left ...",
-                time.as_secs_f32().ceil()
-            );
-        }
         Prompt::Drawing => {
             say!("Drawing, please wait ...");
         }
