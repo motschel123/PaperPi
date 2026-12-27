@@ -64,7 +64,7 @@
         hardware = import ./nix/checks/hardware.nix {
           inherit lib;
           pkgs = pkgsFor system;
-          inherit (self.nixosConfigurations.paperpi) config;
+          inherit (self.nixosConfigurations.paperpi) config extendModules;
         };
         settings = import ./nix/checks/settings.nix {
           inherit lib;

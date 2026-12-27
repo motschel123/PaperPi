@@ -115,6 +115,15 @@ This includes the hardware setup, the driver with its `epaper` command, and the 
 host name, users, SSH and network. [nix/hosts/paperpi.nix](nix/hosts/paperpi.nix) is a
 complete example.
 
+### Switch off the LEDs
+
+This keeps the red power LED and the green activity LED of the Raspberry Pi dark. They still
+light up for a moment while it starts and shuts down. Leave it out to have them back.
+
+```nix
+paperpi.statusLeds = false;
+```
+
 ### Build faster on a PC
 
 On an `x86_64-linux` builder, compiling the Rust programs under emulation is slow. This
