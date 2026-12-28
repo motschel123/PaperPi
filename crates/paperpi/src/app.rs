@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use image::{GrayImage, Luma, imageops};
 use serde::Deserialize;
 
-use crate::browser::{Browser, Event, Options};
+use crate::browser::{Browser, Event, Options, Strip};
 use crate::calibration::{Area, Calibration, Margins};
 use crate::display::{Display, Worker};
 use crate::frame::Frame;
@@ -60,6 +60,9 @@ pub struct Config {
     /// if not set.
     #[serde(default)]
     pub strip: Option<Area>,
+    /// Page to show in the strip. Stays white if not set.
+    #[serde(default)]
+    pub strip_url: Option<String>,
     #[serde(default)]
     pub refresh: Limits,
 }
@@ -83,6 +86,18 @@ impl Config {
             .area(self.rotation)?
             .without(margins, self.rotation)
     }
+
+    /// The part above the touch panel, if there is one and a page for it.
+    fn strip(&self) -> Result<Option<(Area, &str)>, Box<dyn Error + Send + Sync>> {
+        let Some(url) = &self.strip_url else {
+            return Ok(None);
+        };
+        let area = match self.strip {
+            Some(area) => Some(area),
+            None => Area::load_strip(&self.state_dir)?,
+        };
+        Ok(area.map(|area| (area, url.as_str())))
+    }
 }
 
 fn default_scale() -> f32 {
@@ -103,6 +118,10 @@ pub fn run(
     std::fs::create_dir_all(&config.state_dir)?;
     let area = config.area()?;
     println!("Page area: {area}");
+    let strip = config.strip()?;
+    if let Some((area, _)) = strip {
+        println!("Strip: {area}");
+    }
     let mut finger = Finger::new(config.rotation, area);
     let last_refresh = LastRefresh::new(&config.state_dir);
     let start = Instant::now();
@@ -122,9 +141,16 @@ pub fn run(
         scale: config.scale,
         extra_css: &config.extra_css,
         devtools_port: config.devtools_port,
+        strip: strip.map(|(area, url)| Strip {
+            url,
+            pixels: (area.width, area.height),
+        }),
     })?;
     let mut watch = Watch::new(start.elapsed());
     let mut reload_at = None;
+    let mut reload_strip_at = None;
+    // Kept, as a second screenshot would delay the answer to a touch
+    let mut strip_picture = None;
 
     while !should_stop.load(Ordering::Relaxed) {
         if let Some(event) = browser.next_event(TICK)? {
@@ -136,6 +162,11 @@ pub fn run(
                     watch.loaded(now);
                 }
                 Event::Unreachable => reload_at = Some(now + RELOAD_DELAY),
+                Event::StripPainted => {
+                    strip_picture = None;
+                    watch.painted(now);
+                }
+                Event::StripUnreachable => reload_strip_at = Some(now + RELOAD_DELAY),
             }
         }
         for touch in touches.try_iter() {
@@ -148,11 +179,24 @@ pub fn run(
             reload_at = None;
             browser.open_page()?;
         }
+        if reload_strip_at.is_some_and(|at| start.elapsed() >= at) {
+            reload_strip_at = None;
+            browser.open_strip()?;
+        }
 
         if watch.is_due(start.elapsed()) {
             // Before the screenshot, so that a change during it counts for the next one
             watch.checked(start.elapsed());
-            let panel = compose(&browser.screenshot()?, area, config.rotation);
+            if strip_picture.is_none() {
+                strip_picture = browser.strip_screenshot()?;
+            }
+            let page = browser.screenshot()?;
+            let mut parts = vec![];
+            if let (Some((area, _)), Some(picture)) = (strip, &strip_picture) {
+                parts.push((picture, area));
+            }
+            parts.push((&page, area));
+            let panel = compose(&parts, config.rotation);
             schedule.page_shows(start.elapsed(), Frame::from_gray(&panel)?);
         }
 
@@ -190,11 +234,13 @@ pub fn run(
     Ok(())
 }
 
-/// Puts the page into its area. The rest of the display stays white.
-fn compose(page: &GrayImage, area: Area, rotation: Rotation) -> GrayImage {
+/// Puts each picture into its area, later ones on top. The rest of the display stays white.
+fn compose(parts: &[(&GrayImage, Area)], rotation: Rotation) -> GrayImage {
     let (width, height) = rotation.page_size();
     let mut picture = GrayImage::from_pixel(width, height, Luma([255]));
-    imageops::replace(&mut picture, page, area.x.into(), area.y.into());
+    for (part, area) in parts {
+        imageops::replace(&mut picture, *part, area.x.into(), area.y.into());
+    }
     rotation.page_to_panel(picture)
 }
 
@@ -319,7 +365,7 @@ mod tests {
     #[test]
     fn the_page_only_covers_its_area() {
         let page = GrayImage::from_pixel(720, 544, Luma([0]));
-        let picture = compose(&page, AREA, Rotation::None);
+        let picture = compose(&[(&page, AREA)], Rotation::None);
         assert_eq!(picture.dimensions(), (960, 680));
         for (x, y, shade) in picture.enumerate_pixels() {
             let is_inside = (120..840).contains(&x) && y >= 136;

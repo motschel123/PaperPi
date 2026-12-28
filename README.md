@@ -121,6 +121,8 @@ services.paperpi = {
 };
 ```
 
+Any page works, for example [a dashboard of Home Assistant](#use-home-assistant).
+
 | Setting | Default | Meaning |
 |---|---|---|
 | `url` | | Page to show |
@@ -131,7 +133,9 @@ services.paperpi = {
 | `touch.device` | finds one | Input device of the touch panel |
 | `touch.calibration` | last result | See [Calibrate the touch panel](#calibrate-the-touch-panel) |
 | `touch.margins` | last result | Pixels that the page leaves out at the `top`, `right`, `bottom` and `left`. Negative numbers make it larger |
-| `strip` | last result | `x`, `y`, `width` and `height` of the visible part above the touch panel, in pixels. White for now |
+| `strip` | last result | `x`, `y`, `width` and `height` of the visible part above the touch panel, in pixels |
+| `stripUrl` | date and pet | Page to show there. White if `null` |
+| `pet` | cat | See [Change the pet](#change-the-pet) |
 | `refresh.fullIntervalSecs` | `120` | Seconds between full refreshes while the dashboard runs, or more |
 | `refresh.touchPartials` | `5` | Partial refreshes for touches until the next full one, or fewer |
 | `refresh.pagePartials` | `5` | The same for changes of the page itself |
@@ -177,7 +181,7 @@ border by 4 pixels, about 1 mm. The thick line between two arrows shows which bo
 Then tap the check mark in the middle.
 
 If there is space above the touch panel, the last step does the same with a frame around this
-strip. The arrows stay on the touch panel. The strip is white for now, but its size is stored.
+strip. The arrows stay on the touch panel. The strip shows the date and a pet.
 
 Tap the check mark to save, or press Ctrl-C at any time to keep the old calibration. The
 dashboard then starts again.
@@ -187,6 +191,45 @@ Unlike the dashboard, the calibration doesn't wait between full refreshes, and m
 
 The result is stored on the Pi. To keep it for a new SD card, add the lines that it prints
 to your NixOS settings.
+
+### Change the pet
+
+The strip above the touch panel shows the date, and a cat in its living room, with a pillow, a
+window and a food bowl. It does something else every hour, and sleeps at night. It needs no other
+service, and stays when the dashboard cannot be reached. The room and all activities are drawn in
+[strip/pets/cat/cat.js](strip/pets/cat/cat.js), which also explains how this works. To have
+another pet, room or other activities, change a copy of this file and put it on the Pi:
+
+```bash
+scp pet.js user@paperpi.local:
+```
+
+```bash
+ssh -t user@paperpi.local sudo install -m 644 pet.js /var/lib/paperpi/pet.js
+```
+
+It shows up within a minute. Every later copy does, too, and deleting the file brings the cat back.
+To keep it in your NixOS settings instead:
+
+```nix
+services.paperpi.pet = ./pet.js;
+```
+
+### Use Home Assistant
+
+PaperPi doesn't need Home Assistant. But if you have it, one of its dashboards can be the page, with
+weather, calendars, to-do lists and controls:
+
+```nix
+services.paperpi.url = "https://home.example.com/eink-home";
+```
+
+- Give the panel its own user without administrator rights, and [log in](#log-in) once.
+- Choose a black and white theme, as greys become dots.
+- Make everything fit without scrolling. PaperPi prints the size of the page as `Page area` when it
+  starts.
+- Leave out clocks and power meters. Every change uses up one of the few
+  [partial refreshes](#protect-the-panel).
 
 ### Log in
 
@@ -201,7 +244,8 @@ Pi remembers it for as long as the website allows.
 
 2. Open `chrome://inspect` in Chrome or Chromium on your computer. Under *Configure*, add
    `localhost:9222` if it isn't there.
-3. Click *inspect* below the page. Its picture on the left takes clicks and text.
+3. Click *inspect* below the dashboard, not below the strip. Its picture on the left takes
+   clicks and text.
 
 ## Development
 

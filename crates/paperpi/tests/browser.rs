@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use paperpi::app::{self, Config};
-use paperpi::browser::{Browser, Event, Options};
+use paperpi::browser::{Browser, Event, Options, Strip};
 use paperpi::display::Display;
 use paperpi::frame::Frame;
 use paperpi::orientation::Point;
@@ -64,6 +64,10 @@ fn serve_page(page: &str) -> String {
 }
 
 fn open(url: &str, profile: &TempDir) -> Browser {
+    open_with_strip(url, None, profile)
+}
+
+fn open_with_strip(url: &str, strip: Option<Strip>, profile: &TempDir) -> Browser {
     Browser::start(&Options {
         executable: &executable(),
         url,
@@ -73,6 +77,7 @@ fn open(url: &str, profile: &TempDir) -> Browser {
         scale: 1.0,
         extra_css: "",
         devtools_port: 0,
+        strip,
     })
     .unwrap()
 }
@@ -320,6 +325,73 @@ fn the_page_fits_into_the_area_of_a_small_touch_panel() {
         height,
     } = dashboard.next_partial();
     assert_eq!((x, y, width, height), (736, 580, 104, 100));
+    dashboard.stop();
+}
+
+/// The page and the strip are in different windows, and both have to notice changes.
+#[test]
+#[ignore = "needs a browser"]
+fn the_strip_shows_another_page() {
+    let strip = "<!doctype html><body style='margin: 0; background: black'><script>
+        onclick = () => document.body.style.background = 'white';
+        setTimeout(() => document.body.innerHTML =
+            '<div style=\"width: 80px; height: 40px; background: white\">', 8000);
+    </script>";
+    let page = "<!doctype html><style>div { position: absolute; left: 0; top: 0;
+        width: 100px; height: 100px; background: black }</style>
+        <div onclick=\"this.style.background = 'white'\"></div>";
+    let dashboard = Dashboard::start(
+        page,
+        json!({
+            "touch": {"calibration": [0.75, 0, 0.125, 0, 0.8, 0.2]},
+            "strip": {"x": 8, "y": 4, "width": 944, "height": 100},
+            "stripUrl": serve_page(strip),
+        }),
+    );
+    let picture = dashboard.next().1.to_gray();
+    for (x, y, shade) in picture.enumerate_pixels() {
+        let is_strip = (8..952).contains(&x) && (4..104).contains(&y);
+        let is_page = (120..220).contains(&x) && (136..236).contains(&y);
+        assert_eq!(shade[0] == 0, is_strip || is_page, "{x} {y}");
+    }
+
+    dashboard.tap(at(480.0, 50.0)); // on the strip
+    let of_strip = dashboard.next_partial();
+    assert_eq!(of_strip, Region::new(8, 4, 80, 40));
+
+    dashboard.tap(at(170.0, 186.0));
+    let of_page = dashboard.next_partial();
+    assert_eq!(of_page, Region::new(120, 136, 104, 100));
+    dashboard.assert_quiet(Duration::from_secs(2));
+    dashboard.stop();
+}
+
+#[test]
+#[ignore = "needs a browser"]
+fn the_strip_does_not_wait_for_the_page() {
+    // Accepts connections, but never answers
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/", silent.local_addr().unwrap());
+    let strip = Strip {
+        url: &serve_page("<!doctype html><body style='background: black'>"),
+        pixels: (944, 100),
+    };
+    let profile = tempfile::tempdir().unwrap();
+    let mut browser = open_with_strip(&url, Some(strip), &profile);
+    wait_for(&mut browser, Event::StripPainted);
+    events_for(&mut browser, Duration::from_millis(500));
+    let picture = browser.strip_screenshot().unwrap().unwrap();
+    assert_eq!(picture.dimensions(), (944, 100));
+    assert_eq!(picture.get_pixel(500, 50)[0], 0);
+    browser.screenshot().unwrap();
+}
+
+#[test]
+#[ignore = "needs a browser"]
+fn without_a_place_for_it_there_is_no_strip() {
+    let black = serve_page("<!doctype html><body style='background: black'>");
+    let dashboard = Dashboard::start("<!doctype html>", json!({"stripUrl": black}));
+    assert!(dashboard.next().1 == Frame::white());
     dashboard.stop();
 }
 

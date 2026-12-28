@@ -31,11 +31,20 @@
         width = 944;
         height = 100;
       };
+      stripUrl = "http://localhost:8080/strip";
       refresh = {
         fullIntervalSecs = 600;
         touchPartials = 3;
         largeChange = 1;
       };
+    };
+    otherPet = {
+      url = "https://dashboard.example.com";
+      pet = ../../strip/pets/cat/cat.js;
+    };
+    noStrip = {
+      url = "https://dashboard.example.com";
+      stripUrl = null;
     };
   };
   refused = {

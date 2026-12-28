@@ -1,0 +1,78 @@
+<!doctype html>
+<!-- Shown above the touch panel. Everything scales with the height of the strip. -->
+<html lang="en">
+  <meta charset="utf-8">
+  <title>Strip</title>
+  <style>
+    body { margin: 0; height: 100vh; display: flex; overflow: hidden; background: #fff; color: #000;
+      font: 500 17vh/1.2 "Liberation Sans", Arial, sans-serif; }
+    #date, #pet { width: 50%; box-sizing: border-box; position: relative; }
+    #date { display: flex; flex-direction: column; justify-content: center; padding-left: 21vh; }
+    #weekday { font-size: 36vh; font-weight: 700; line-height: 1.1; }
+    #pet { border-left: 2px solid #000; }
+    #pet::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: #000; }
+    #pet svg { position: absolute; bottom: 2px; width: 100%; height: calc(100% - 2px); }
+    /* What the drawings of a pet can use */
+    #pet .w { fill: #fff; }
+    #pet .limb, #pet .line { fill: none; stroke: #000; stroke-linecap: round; stroke-linejoin: round; }
+    #pet .limb { stroke-width: 10; }
+    #pet .line { stroke-width: 2; }
+    #pet .line.w { stroke: #fff; }
+    #pet .line.thick { stroke-width: 4; }
+    #pet .outlined { stroke: #fff; stroke-width: 4; paint-order: stroke; }
+    #pet .limb.outlined { stroke-width: 16; }
+    #pet .halo * { fill: #fff; stroke: #fff; stroke-width: 8; }
+    #pet .halo .line { fill: none; stroke-width: 8; }
+    #pet .halo .limb { fill: none; stroke-width: 18; }
+  </style>
+  <div id="date"><div id="weekday"></div><div id="day"></div></div>
+  <div id="pet"></div>
+  <script>
+    // Often enough to notice when the clock was set, as the Raspberry Pi starts with a wrong one
+    const UPDATE_INTERVAL = 30_000;
+
+    const isDuring = ([from, to], hour) => from <= to ? hour >= from && hour <= to : hour >= from || hour <= to;
+    // The same number for the same hour, so that a restart doesn't move the pet
+    const random = hours => { const x = Math.sin(hours * 12.9898 + 1) * 43758.5453; return x - Math.floor(x); };
+
+    // Without a change, nothing may be painted
+    function show(id, html) {
+      const element = document.getElementById(id);
+      if (element.shown !== html) element.innerHTML = element.shown = html;
+    }
+
+    function showDate(now) {
+      const format = options => new Intl.DateTimeFormat("en-GB", options).format(now);
+      show("weekday", format({weekday: "long"}));
+      show("day", format({day: "numeric", month: "long"}));
+    }
+
+    function showPet({room = "", activities}, now) {
+      const hours = Math.floor(now / 3_600_000 - now.getTimezoneOffset() / 60);
+      const possible = activities.filter(({hours: during}) => !during || isDuring(during, now.getHours()));
+      const {drawing, places = [0]} = possible[hours % possible.length] ?? {drawing: ""};
+      const place = places[Math.floor(random(hours) * places.length)];
+      show("pet", `<svg viewBox="0 0 420 100" preserveAspectRatio="xMidYMax">
+        ${room}<g transform="translate(${place})">${drawing}</g></svg>`);
+    }
+
+    // Loads the file every time, so that another pet can be put in its place at any time
+    function loadPet(file, onError) {
+      const script = document.createElement("script");
+      script.src = `${file}?${Date.now()}`;
+      script.onload = () => { script.remove(); if (window.pet) showPet(window.pet, new Date()); };
+      script.onerror = () => { script.remove(); onError?.(); };
+      document.head.append(script);
+    }
+
+    function update() {
+      showDate(new Date());
+      const file = new URLSearchParams(location.search).get("pet");
+      if (file) loadPet(file, () => loadPet("pets/cat/cat.js"));
+      else loadPet("pets/cat/cat.js");
+    }
+
+    update();
+    setInterval(update, UPDATE_INTERVAL);
+  </script>
+</html>

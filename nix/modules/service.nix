@@ -106,8 +106,23 @@ in {
         height = 100;
       };
       description = ''
-        The part of the display above the touch panel that can be seen. Stays white for now.
-        Uses the result of `paperpi-calibrate` if not set.
+        The part of the display above the touch panel that can be seen. Uses the result of
+        `paperpi-calibrate` if not set.
+      '';
+    };
+    stripUrl = mkOption {
+      type = types.nullOr (types.strMatching "(https?|file)://.+");
+      default = "file://${../../strip}/index.html?pet=${lib.escapeURL "${cfg.pet}"}";
+      defaultText = lib.literalMD "the date and a pet";
+      description = "Page to show in the strip. Stays white if `null`.";
+    };
+    pet = mkOption {
+      type = types.path;
+      default = "/var/lib/paperpi/pet.js";
+      example = lib.literalExpression "./dog.js";
+      description = ''
+        The drawings of the pet in the strip. Shows a cat as long as there is no such file, and
+        notices a new one by itself.
       '';
     };
 
@@ -127,7 +142,7 @@ in {
 
   config = lib.mkIf cfg.enable {
     services.paperpi.settings = {
-      inherit (cfg) url rotation scale extraCss devtoolsPort touch strip refresh;
+      inherit (cfg) url rotation scale extraCss devtoolsPort touch strip stripUrl refresh;
       browser = lib.getExe cfg.browser;
       stateDir = "/var/lib/paperpi";
       cacheDir = "/run/paperpi/cache";

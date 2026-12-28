@@ -21,6 +21,7 @@ its own tests.
 | `crates/paperpi/` | The program, in Rust |
 | `bin/` | Scripts for checks, the SD card image and the driver |
 | `development/` | This guide, and the script to try changes on the Raspberry Pi |
+| `strip/` | Page above the touch panel, with the date and the pet from `strip/pets/` |
 | `rusty_waveshare_drivers/` | Panel driver, as a submodule |
 
 ## Try it without a panel
@@ -73,8 +74,8 @@ development/deploy.sh --undo
 - Your build lies over the installed program, so the service and `paperpi-calibrate` both use
   it, with the settings of the Raspberry Pi. The Nix store stays as it is.
 - It is gone after a reboot, and after a NixOS deploy that brings another program.
-- It only replaces the Rust program. Changes to `nix/`, such as new settings, need a NixOS
-  deploy.
+- It only replaces the Rust program. Changes to `nix/` and `strip/`, such as new settings, need a
+  NixOS deploy.
 - Every run turns the display white and draws the page again. Don't do it over and over, to
   [protect the panel](../README.md#protect-the-panel). Try changes without a panel first.
 
