@@ -9,9 +9,7 @@
     #date, #pet { width: 50%; box-sizing: border-box; position: relative; }
     #date { display: flex; flex-direction: column; justify-content: center; padding-left: 21vh; }
     #weekday { font-size: 36vh; font-weight: 700; line-height: 1.1; }
-    #pet { border-left: 2px solid #000; }
-    #pet::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 2px; background: #000; }
-    #pet svg { position: absolute; bottom: 2px; width: 100%; height: calc(100% - 2px); }
+    #pet svg { position: absolute; width: 100%; height: 100%; }
     /* What the drawings of a pet can use */
     #pet .w { fill: #fff; }
     #pet .limb, #pet .line { fill: none; stroke: #000; stroke-linecap: round; stroke-linejoin: round; }
